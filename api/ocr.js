@@ -55,6 +55,12 @@ export default {
       outgoing.append('language', 'auto');
       outgoing.append('OCREngine', '3');
 
+      // Improve recognition of small and low-resolution text.
+      outgoing.append('scale', 'true');
+
+      // Automatically correct image orientation.
+      outgoing.append('detectOrientation', 'true');
+
       const response = await fetch(
         'https://api.ocr.space/parse/image',
         {
