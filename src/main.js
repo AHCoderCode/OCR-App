@@ -1,6 +1,5 @@
 
 import './style.css';
-import { createWorker } from 'tesseract.js';
 
 const app = document.querySelector('#app');
 
@@ -13,7 +12,7 @@ app.innerHTML = `
 
     <div class="privacy-badge">
       <span class="privacy-dot"></span>
-      Private browser processing
+      Secure server processing
     </div>
   </header>
 
@@ -22,13 +21,12 @@ app.innerHTML = `
       <p class="eyebrow">DOCUMENT INTELLIGENCE</p>
       <h1>Turn documents into <span>text.</span></h1>
       <p class="subtitle">
-        Extract text from images and PDF documents in seconds.
+        Extract text from images and documents in seconds.
       </p>
     </section>
 
     <section class="tool-grid">
       <section class="panel upload-panel">
-
         <div class="panel-heading">
           <div>
             <h2>Upload document</h2>
@@ -40,7 +38,7 @@ app.innerHTML = `
         <input
           id="fileInput"
           type="file"
-          accept="image/*"
+          accept="image/jpeg,image/png,image/gif,image/bmp"
           hidden
         >
 
@@ -54,7 +52,7 @@ app.innerHTML = `
           <span class="upload-icon">↑</span>
           <strong>Drop your image here</strong>
           <span class="browse-text">or browse files</span>
-          <small>JPG, PNG, WEBP, GIF or BMP · Maximum 20 MB</small>
+          <small>JPG, PNG, GIF or BMP · Maximum 1 MB</small>
         </div>
 
         <div id="filePreview" class="file-preview"></div>
@@ -65,19 +63,13 @@ app.innerHTML = `
 
         <div class="recognition-settings">
           <h3>Recognition settings</h3>
-
-          <label for="language">Document language</label>
-
-          <select id="language">
-            <option value="eng">English</option>
-            <option value="urd">Urdu</option>
-            <option value="ara">Arabic</option>
-            <option value="spa">Spanish</option>
-            <option value="fra">French</option>
-            <option value="deu">German</option>
-          </select>
-
-          <small>Choose the language used in your document.</small>
+          <label>Document language</label>
+          <div class="auto-detection">
+            <strong>Automatic detection</strong>
+            <small>
+              Engine 3 detects languages and mixed scripts automatically.
+            </small>
+          </div>
         </div>
 
         <button id="scanBtn" class="primary-btn" disabled>
@@ -96,7 +88,6 @@ app.innerHTML = `
             <div id="progressBar" class="progress-bar"></div>
           </div>
         </div>
-
       </section>
 
       <section class="panel result-panel">
@@ -139,7 +130,7 @@ app.innerHTML = `
 
   <footer class="footer">
     <span class="footer-brand">TEXTORA</span>
-    <span>Free OCR · Browser-based processing</span>
+    <span>Multilingual OCR · Automatic language detection</span>
   </footer>
 
   <div id="toast" class="toast" role="status"></div>
@@ -156,20 +147,15 @@ const output = $('output');
 
 let selectedFile = null;
 let previewUrl = null;
-let worker = null;
-let workerLanguage = null;
 let isProcessing = false;
+
+const MAX_FILE_SIZE = 1 * 1024 * 1024;
 
 const allowedTypes = [
   'image/jpeg',
   'image/png',
-  'image/webp',
   'image/gif',
   'image/bmp'
-];
-
-const allowedExtensions = [
-  'jpg', 'jpeg', 'png', 'webp', 'gif', 'bmp'
 ];
 
 function showStatus(message, type = '') {
@@ -239,34 +225,25 @@ function clearFile() {
   $('resultStatus').textContent = 'Waiting for recognition';
 
   resetProgress();
-
   showStatus('Waiting for an image.');
 }
 
 function handleFile(file) {
   if (!file || isProcessing) return;
 
-  const extension = file.name.split('.').pop().toLowerCase();
-
-  const supported =
-    allowedTypes.includes(file.type) ||
-    (allowedExtensions.includes(extension) &&
-      (!file.type || file.type.startsWith('image/')));
-
-  if (!supported) {
-    showStatus('Please select a supported image.', 'error');
+  if (!allowedTypes.includes(file.type)) {
+    showStatus('Please select a JPG, PNG, GIF or BMP image.', 'error');
     return;
   }
 
-  if (file.size > 20 * 1024 * 1024) {
-    showStatus('Image must be smaller than 20 MB.', 'error');
+  if (file.size > MAX_FILE_SIZE) {
+    showStatus('Image must be 1 MB or smaller on the free OCR API.', 'error');
     return;
   }
 
   clearFile();
 
   selectedFile = file;
-
   previewUrl = URL.createObjectURL(file);
 
   const image = document.createElement('img');
@@ -280,8 +257,7 @@ function handleFile(file) {
   name.textContent = file.name;
 
   const size = document.createElement('small');
-  size.textContent =
-    `${(file.size / 1024 / 1024).toFixed(2)} MB`;
+  size.textContent = `${(file.size / 1024).toFixed(1)} KB`;
 
   details.append(name, size);
 
@@ -310,34 +286,26 @@ function handleFile(file) {
   $('resultStatus').textContent = 'Ready for extraction';
 }
 
-// Explicitly open the file picker when the upload area is clicked.
 dropZone.addEventListener('click', () => {
-  if (!isProcessing) {
-    fileInput.click();
-  }
+  if (!isProcessing) fileInput.click();
 });
 
-// Allow keyboard users to open the picker too.
 dropZone.addEventListener('keydown', (event) => {
   if (event.key === 'Enter' || event.key === ' ') {
     event.preventDefault();
-    fileInput.click();
+
+    if (!isProcessing) fileInput.click();
   }
 });
 
-// Detect file selection.
 fileInput.addEventListener('change', (event) => {
   const file = event.currentTarget.files?.[0];
 
-  if (file) {
-    handleFile(file);
-  }
+  if (file) handleFile(file);
 
-  // Allows selecting the same file again later.
   event.currentTarget.value = '';
 });
 
-// Drag and drop support.
 dropZone.addEventListener('dragover', (event) => {
   event.preventDefault();
 
@@ -355,41 +323,9 @@ dropZone.addEventListener('drop', (event) => {
   dropZone.classList.remove('dragging');
 
   if (!isProcessing) {
-    const file = event.dataTransfer.files?.[0];
-    handleFile(file);
+    handleFile(event.dataTransfer.files?.[0]);
   }
 });
-
-async function getWorker(language) {
-  if (worker && workerLanguage === language) {
-    return worker;
-  }
-
-  if (worker) {
-    await worker.terminate();
-    worker = null;
-    workerLanguage = null;
-  }
-
-  setProgress(2, 'Loading OCR engine...');
-
-  const newWorker = await createWorker(language, 1, {
-    logger: (message) => {
-      const progress = message.progress || 0;
-
-      if (message.status === 'recognizing text') {
-        setProgress(55 + progress * 45, 'Recognizing text...');
-      } else {
-        setProgress(5 + progress * 45, 'Preparing recognition engine...');
-      }
-    }
-  });
-
-  worker = newWorker;
-  workerLanguage = language;
-
-  return worker;
-}
 
 async function extractText() {
   if (!selectedFile || isProcessing) return;
@@ -408,27 +344,41 @@ async function extractText() {
   $('resultStatus').textContent = 'Recognition in progress';
 
   try {
-    const activeWorker = await getWorker($('language').value);
+    setProgress(10, 'Uploading image securely...');
 
-    setProgress(55, 'Analyzing your image...');
+    const formData = new FormData();
+    formData.append('file', selectedFile);
 
-    const result = await activeWorker.recognize(selectedFile);
+    setProgress(25, 'Sending image to OCR engine...');
 
-    output.value = result.data.text;
+    const response = await fetch('/api/ocr', {
+      method: 'POST',
+      body: formData
+    });
 
+    setProgress(75, 'Recognizing text...');
+
+    const result = await response.json();
+
+    if (!response.ok) {
+      throw new Error(result.error || 'OCR processing failed.');
+    }
+
+    const extractedText = result.text || '';
+
+    output.value = extractedText;
     updateWordCount();
 
     setProgress(100, 'Recognition complete');
 
-    if (result.data.text.trim()) {
-      $('resultStatus').textContent =
-        `Completed · ${Math.round(result.data.confidence)}% confidence`;
+    if (extractedText.trim()) {
+      $('resultStatus').textContent = 'Extraction completed';
 
       showStatus('Text extracted successfully.', 'success');
       showToast('Text extracted successfully!');
     } else {
       $('resultStatus').textContent = 'No text detected';
-      showStatus('No readable text found.', 'error');
+      showStatus('No readable text found in this image.', 'error');
     }
 
   } catch (error) {
@@ -437,9 +387,11 @@ async function extractText() {
     $('resultStatus').textContent = 'Recognition failed';
 
     showStatus(
-      'OCR failed. Check your internet connection and try again.',
+      error.message || 'OCR failed. Please try again.',
       'error'
     );
+
+    showToast('Could not extract text.');
 
   } finally {
     isProcessing = false;
@@ -486,7 +438,6 @@ $('downloadBtn').addEventListener('click', () => {
 });
 
 window.addEventListener('beforeunload', () => {
-  if (worker) worker.terminate();
   if (previewUrl) URL.revokeObjectURL(previewUrl);
 });
 
