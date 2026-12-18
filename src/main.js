@@ -52,7 +52,7 @@ app.innerHTML = `
           <span class="upload-icon">↑</span>
           <strong>Drop your image here</strong>
           <span class="browse-text">or browse files</span>
-          <small>JPG, PNG, GIF or BMP · Maximum 1 MB</small>
+          <small>JPG, PNG, GIF or BMP · Automatic optimization</small>
         </div>
 
         <div id="filePreview" class="file-preview"></div>
@@ -149,7 +149,7 @@ let selectedFile = null;
 let previewUrl = null;
 let isProcessing = false;
 
-const MAX_FILE_SIZE = 1 * 1024 * 1024;
+const MAX_FILE_SIZE = 1024 * 1024;
 
 const allowedTypes = [
   'image/jpeg',
@@ -236,11 +236,6 @@ function handleFile(file) {
     return;
   }
 
-  if (file.size > MAX_FILE_SIZE) {
-    showStatus('Image must be 1 MB or smaller on the free OCR API.', 'error');
-    return;
-  }
-
   clearFile();
 
   selectedFile = file;
@@ -282,8 +277,112 @@ function handleFile(file) {
 
   scanBtn.disabled = false;
 
-  showStatus('Image selected successfully.', 'success');
+  showStatus(
+    file.size > MAX_FILE_SIZE
+      ? 'Large image selected. It will be optimized automatically.'
+      : 'Image selected successfully.',
+    'success'
+  );
+
   $('resultStatus').textContent = 'Ready for extraction';
+}
+
+function loadImage(file) {
+  return new Promise((resolve, reject) => {
+    const url = URL.createObjectURL(file);
+    const image = new Image();
+
+    image.onload = () => {
+      URL.revokeObjectURL(url);
+      resolve(image);
+    };
+
+    image.onerror = () => {
+      URL.revokeObjectURL(url);
+      reject(new Error('Could not read this image.'));
+    };
+
+    image.src = url;
+  });
+}
+
+function canvasToBlob(canvas, quality) {
+  return new Promise((resolve, reject) => {
+    canvas.toBlob(
+      blob => {
+        if (blob) resolve(blob);
+        else reject(new Error('Image compression failed.'));
+      },
+      'image/jpeg',
+      quality
+    );
+  });
+}
+
+async function optimizeImage(file) {
+  if (file.size <= MAX_FILE_SIZE) {
+    return file;
+  }
+
+  if (file.type === 'image/gif') {
+    throw new Error(
+      'This GIF is larger than 1 MB. Please use a smaller GIF or convert it to a still image.'
+    );
+  }
+
+  const image = await loadImage(file);
+
+  let width = image.naturalWidth;
+  let height = image.naturalHeight;
+
+  const MAX_DIMENSION = 4000;
+
+  if (Math.max(width, height) > MAX_DIMENSION) {
+    const scale = MAX_DIMENSION / Math.max(width, height);
+
+    width = Math.round(width * scale);
+    height = Math.round(height * scale);
+  }
+
+  for (let attempt = 0; attempt < 8; attempt++) {
+    const canvas = document.createElement('canvas');
+
+    canvas.width = width;
+    canvas.height = height;
+
+    const context = canvas.getContext('2d');
+
+    if (!context) {
+      throw new Error('Could not prepare image compression.');
+    }
+
+    context.fillStyle = '#ffffff';
+    context.fillRect(0, 0, width, height);
+
+    context.drawImage(image, 0, 0, width, height);
+
+    const quality = Math.max(0.45, 0.92 - attempt * 0.07);
+
+    const blob = await canvasToBlob(canvas, quality);
+
+    if (blob.size <= MAX_FILE_SIZE) {
+      return new File(
+        [blob],
+        file.name.replace(/\.[^.]+$/, '') + '.jpg',
+        { type: 'image/jpeg', lastModified: Date.now() }
+      );
+    }
+
+    canvas.width = 0;
+    canvas.height = 0;
+
+    width = Math.round(width * 0.85);
+    height = Math.round(height * 0.85);
+  }
+
+  throw new Error(
+    'This image could not be compressed below 1 MB while preserving sufficient quality. Please try a smaller or clearer image.'
+  );
 }
 
 dropZone.addEventListener('click', () => {
@@ -332,6 +431,8 @@ async function extractText() {
 
   isProcessing = true;
 
+  const originalFile = selectedFile;
+
   scanBtn.disabled = true;
   fileInput.disabled = true;
   dropZone.setAttribute('aria-disabled', 'true');
@@ -344,12 +445,23 @@ async function extractText() {
   $('resultStatus').textContent = 'Recognition in progress';
 
   try {
-    setProgress(10, 'Uploading image securely...');
+    setProgress(5, 'Preparing your image...');
+
+    const optimizedFile = await optimizeImage(originalFile);
+
+    if (optimizedFile.size > MAX_FILE_SIZE) {
+      throw new Error('Image must be 1 MB or smaller after optimization.');
+    }
 
     const formData = new FormData();
-    formData.append('file', selectedFile);
+    formData.append('file', optimizedFile);
 
-    setProgress(25, 'Sending image to OCR engine...');
+    setProgress(
+      25,
+      optimizedFile === originalFile
+        ? 'Uploading original image...'
+        : 'Image optimized. Uploading...'
+    );
 
     const response = await fetch('/api/ocr', {
       method: 'POST',
