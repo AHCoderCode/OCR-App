@@ -3,6 +3,7 @@ import os
 import re
 import secrets
 import threading
+import unicodedata
 import warnings
 from contextlib import asynccontextmanager
 from io import BytesIO
@@ -25,8 +26,10 @@ Image.MAX_IMAGE_PIXELS = MAX_IMAGE_PIXELS
 
 _engine: ALPR | None = None
 _region_ocr: RapidOCR | None = None
+_urdu_region_ocr: RapidOCR | None = None
 _engine_lock = threading.Lock()
 _region_ocr_lock = threading.Lock()
+_urdu_region_ocr_lock = threading.Lock()
 _inference_lock = threading.Lock()
 
 
@@ -117,14 +120,19 @@ def match_region_label(texts: list[str]) -> dict[str, Any] | None:
     matches: list[tuple[str, str | None, str, int]] = []
 
     for index, raw_text in enumerate(texts):
-        normalized = normalize_region_text(raw_text)
+        raw_value = str(raw_text)
+        normalized = normalize_region_text(raw_value)
+        tokens = re.findall(r"[A-Z0-9]+", raw_value.upper())
 
-        if not normalized:
+        if not normalized and not tokens:
             continue
 
         for marker, region, city in REGION_LABELS:
-            if marker in normalized:
-                matches.append((region, city, str(raw_text), index))
+            # ICT must be a standalone marker; matching it inside words such as
+            # FICT would create a false Islamabad result.
+            found = marker in tokens if marker == "ICT" else marker in normalized
+            if found:
+                matches.append((region, city, raw_value, index))
 
     regions = {item[0] for item in matches}
 
@@ -144,6 +152,57 @@ def match_region_label(texts: list[str]) -> dict[str, Any] | None:
     }
 
 
+def normalize_urdu_label(value: Any) -> str:
+    normalized = unicodedata.normalize("NFKC", str(value or "")).replace("\u0640", "")
+    return "".join(
+        character
+        for character in normalized
+        if character.isalnum() and not unicodedata.combining(character)
+    )
+
+
+def match_country_label(
+    english_texts: list[str],
+    urdu_texts: list[str],
+) -> dict[str, Any] | None:
+    for index, raw_text in enumerate(english_texts):
+        raw_value = str(raw_text)
+        tokens = re.findall(r"[A-Z0-9]+", raw_value.upper())
+        compact = normalize_region_text(raw_value)
+
+        if "PAKISTAN" in tokens or "PAKISTAN" in compact:
+            return {
+                "country_hint": "Pakistan",
+                "matched_text": raw_value,
+                "match_index": index,
+                "language": "english",
+            }
+
+        # PK is accepted only as a standalone token, never as a substring
+        # inside a registration number or unrelated word.
+        if "PK" in tokens:
+            return {
+                "country_hint": "Pakistan",
+                "matched_text": raw_value,
+                "match_index": index,
+                "language": "english",
+            }
+
+    for index, raw_text in enumerate(urdu_texts):
+        raw_value = str(raw_text)
+        normalized = normalize_urdu_label(raw_value)
+
+        if "پاکستان" in normalized:
+            return {
+                "country_hint": "Pakistan",
+                "matched_text": raw_value,
+                "match_index": index,
+                "language": "urdu",
+            }
+
+    return None
+
+
 def get_region_ocr() -> RapidOCR:
     global _region_ocr
 
@@ -157,6 +216,23 @@ def get_region_ocr() -> RapidOCR:
             )
 
         return _region_ocr
+
+
+def get_urdu_region_ocr() -> RapidOCR:
+    global _urdu_region_ocr
+
+    with _urdu_region_ocr_lock:
+        if _urdu_region_ocr is None:
+            _urdu_region_ocr = RapidOCR(
+                params={
+                    "Det.lang_type": "en",
+                    "Rec.lang_type": "arabic",
+                    "Rec.model_type": "mobile",
+                    "Rec.ocr_version": "PP-OCRv5",
+                }
+            )
+
+        return _urdu_region_ocr
 
 
 def read_plate_jurisdiction(
@@ -179,6 +255,12 @@ def read_plate_jurisdiction(
             "region_score": None,
             "region_source": "plate_crop_unavailable",
             "region_texts": [],
+            "country_hint": None,
+            "country_score": None,
+            "country_source": "plate_crop_unavailable",
+            "country_text": None,
+            "urdu_texts": [],
+            "urdu_ocr_status": "not_run",
         }
 
     longest_side = max(crop.shape[:2])
@@ -192,29 +274,76 @@ def read_plate_jurisdiction(
             interpolation=cv2.INTER_CUBIC,
         )
 
-    result = get_region_ocr()(crop)
-    texts = [str(value) for value in (getattr(result, "txts", None) or ())]
-    scores = list(getattr(result, "scores", None) or ())
-    match = match_region_label(texts)
+    english_result = get_region_ocr()(crop)
+    english_texts = [
+        str(value) for value in (getattr(english_result, "txts", None) or ())
+    ]
+    english_scores = list(getattr(english_result, "scores", None) or ())
+    region_match = match_region_label(english_texts)
 
-    if not match:
-        return {
-            "region_hint": None,
-            "city_hint": None,
-            "region_score": None,
-            "region_source": "not_found_in_plate_text",
-            "region_texts": texts[:12],
-        }
+    try:
+        urdu_result = get_urdu_region_ocr()(crop)
+        urdu_texts = [
+            str(value) for value in (getattr(urdu_result, "txts", None) or ())
+        ]
+        urdu_scores = list(getattr(urdu_result, "scores", None) or ())
+        urdu_ocr_status = "ok"
+    except Exception:
+        urdu_texts = []
+        urdu_scores = []
+        urdu_ocr_status = "unavailable"
 
-    match_index = match["match_index"]
-    score = scores[match_index] if match_index < len(scores) else None
+    country_match = match_country_label(english_texts, urdu_texts)
+
+    region_score = None
+    if region_match:
+        match_index = region_match["match_index"]
+        score = (
+            english_scores[match_index]
+            if match_index < len(english_scores)
+            else None
+        )
+        region_score = confidence_value(score)
+
+    country_score = None
+    country_source = "not_found_in_plate_text"
+    country_text = None
+
+    if country_match:
+        country_text = country_match["matched_text"]
+        match_index = country_match["match_index"]
+
+        if country_match["language"] == "urdu":
+            score = urdu_scores[match_index] if match_index < len(urdu_scores) else None
+            country_source = "separate_urdu_plate_text_ocr"
+        else:
+            score = (
+                english_scores[match_index]
+                if match_index < len(english_scores)
+                else None
+            )
+            country_source = "separate_english_plate_text_ocr"
+
+        country_score = confidence_value(score)
+    elif urdu_ocr_status == "unavailable":
+        country_source = "urdu_ocr_unavailable"
 
     return {
-        "region_hint": match["region_hint"],
-        "city_hint": match["city_hint"],
-        "region_score": confidence_value(score),
-        "region_source": "separate_plate_text_ocr",
-        "region_texts": texts[:12],
+        "region_hint": region_match["region_hint"] if region_match else None,
+        "city_hint": region_match["city_hint"] if region_match else None,
+        "region_score": region_score,
+        "region_source": (
+            "separate_plate_text_ocr"
+            if region_match
+            else "not_found_in_plate_text"
+        ),
+        "region_texts": english_texts[:12],
+        "country_hint": country_match["country_hint"] if country_match else None,
+        "country_score": country_score,
+        "country_source": country_source,
+        "country_text": country_text,
+        "urdu_texts": urdu_texts[:12],
+        "urdu_ocr_status": urdu_ocr_status,
     }
 
 
@@ -384,6 +513,12 @@ def predictions_to_candidates(
                 "region_texts": [],
                 "model_region_hint": ocr.region if ocr else None,
                 "model_region_score": confidence_value(ocr.region_confidence) if ocr else None,
+                "country_hint": None,
+                "country_score": None,
+                "country_source": "not_found_in_plate_text",
+                "country_text": None,
+                "urdu_texts": [],
+                "urdu_ocr_status": "not_run",
                 "box": box_to_dict(detection.bounding_box, width, height),
                 "recognition_pass": pass_name,
                 "alternative_texts": [],
@@ -512,6 +647,7 @@ async def health() -> dict[str, Any]:
         "detector_model": detector_model,
         "ocr_model": ocr_model,
         "region_ocr_model": "RapidOCR English PP-OCRv6 small",
+        "urdu_ocr_model": "RapidOCR PP-OCRv5 Arabic mobile (Urdu-supported)",
         "enhanced_retry_enabled": env_bool("ANPR_ENABLE_ENHANCED_RETRY", True),
     }
 
