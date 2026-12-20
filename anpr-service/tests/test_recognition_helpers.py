@@ -6,7 +6,9 @@ from main import (
     enhance_for_retry,
     match_region_label,
     merge_candidates,
+    match_country_label,
     normalize_plate_text,
+    normalize_urdu_label,
 )
 
 
@@ -94,3 +96,47 @@ def test_plate_serial_alone_does_not_guess_a_region():
 
 def test_conflicting_region_labels_are_not_guessed():
     assert match_region_label(["SINDH", "PUNJAB"]) is None
+
+
+
+def test_ict_marker_maps_to_islamabad_capital_territory():
+    match = match_region_label(["ICT", "300-300"])
+
+    assert match is not None
+    assert match["region_hint"] == "Islamabad Capital Territory"
+    assert match["city_hint"] == "Islamabad"
+
+
+def test_ict_inside_an_unrelated_word_does_not_create_a_region():
+    assert match_region_label(["FICT RG 776"]) is None
+
+
+def test_country_is_detected_from_pakistan_or_standalone_pk():
+    pakistan = match_country_label(["Pakistan", "AB1234"], [])
+    country_code = match_country_label(["PK", "AB1234"], [])
+
+    assert pakistan is not None
+    assert pakistan["country_hint"] == "Pakistan"
+    assert pakistan["language"] == "english"
+    assert country_code is not None
+    assert country_code["country_hint"] == "Pakistan"
+
+
+def test_pk_inside_an_unrelated_token_is_not_a_country_label():
+    assert match_country_label(["PACK123", "AB1234"], []) is None
+
+
+def test_urdu_pakistan_label_is_recognized_as_a_country():
+    match = match_country_label([], ["پاکستان"])
+
+    assert match is not None
+    assert match["country_hint"] == "Pakistan"
+    assert match["language"] == "urdu"
+    assert normalize_urdu_label(" پَاکِستان ") == "پاکستان"
+
+
+def test_country_label_does_not_infer_a_province():
+    country = match_country_label([], ["پاکستان"])
+
+    assert country is not None
+    assert match_region_label(["پاکستان"]) is None
