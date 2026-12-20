@@ -261,7 +261,25 @@ function createPlateCard(plate, index) {
     location.textContent = 'Image location unavailable';
   }
 
-  card.append(top, text, scores, location);
+  const alternatives = Array.isArray(plate.alternative_texts)
+    ? plate.alternative_texts.filter((value) => value && value !== plate.text)
+    : [];
+
+  if (alternatives.length > 0) {
+    const alternativeLine = document.createElement('div');
+    alternativeLine.className = 'plate-alternatives';
+
+    const alternativeLabel = document.createElement('span');
+    alternativeLabel.textContent = 'Other model readings: ';
+
+    const alternativeValues = document.createElement('strong');
+    alternativeValues.textContent = alternatives.join(' · ');
+
+    alternativeLine.append(alternativeLabel, alternativeValues);
+    card.append(top, text, scores, alternativeLine, location);
+  } else {
+    card.append(top, text, scores, location);
+  }
   return card;
 }
 
