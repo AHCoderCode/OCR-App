@@ -1,4 +1,5 @@
 import numpy as np
+import main
 
 from main import (
     box_iou,
@@ -140,3 +141,25 @@ def test_country_label_does_not_infer_a_province():
 
     assert country is not None
     assert match_region_label(["پاکستان"]) is None
+
+def test_urdu_ocr_uses_required_rapidocr_enum_configuration(monkeypatch):
+    expected_engine = object()
+    captured = {}
+
+    def fake_rapidocr(*, params):
+        captured.update(params)
+        return expected_engine
+
+    monkeypatch.setattr(main, "RapidOCR", fake_rapidocr)
+    monkeypatch.setattr(main, "_urdu_region_ocr", None)
+
+    engine = main.get_urdu_region_ocr()
+
+    assert engine is expected_engine
+    assert captured == {
+        "Det.lang_type": main.LangDet.EN,
+        "Rec.lang_type": main.LangRec.ARABIC,
+        "Rec.model_type": main.ModelType.MOBILE,
+        "Rec.ocr_version": main.OCRVersion.PPOCRV5,
+    }
+
