@@ -1,0 +1,69 @@
+import numpy as np
+
+from main import (
+    box_iou,
+    confidence_value,
+    enhance_for_retry,
+    merge_candidates,
+    normalize_plate_text,
+)
+
+
+def make_candidate(text, x1, y1, x2, y2, character_score, pass_name):
+    return {
+        "text": text,
+        "raw_text": text,
+        "detection_score": 0.9,
+        "character_score": character_score,
+        "region_hint": None,
+        "region_score": None,
+        "box": {"x1": x1, "y1": y1, "x2": x2, "y2": y2},
+        "recognition_pass": pass_name,
+        "alternative_texts": [],
+        "human_verification_required": True,
+    }
+
+
+def test_normalize_plate_text_removes_separators_and_keeps_unicode():
+    assert normalize_plate_text(" ab-123 cd ") == "AB123CD"
+    assert normalize_plate_text("ا ب - ۱۲۳") == "اب۱۲۳"
+    assert normalize_plate_text(None) == ""
+
+
+def test_confidence_value_handles_lists_and_invalid_values():
+    assert confidence_value([0.8, 0.6, None]) == 0.7
+    assert confidence_value(float("nan")) is None
+    assert confidence_value([None, "bad"]) is None
+
+
+def test_box_iou_calculates_overlap():
+    first = {"x1": 0, "y1": 0, "x2": 100, "y2": 100}
+    second = {"x1": 50, "y1": 50, "x2": 150, "y2": 150}
+    assert round(box_iou(first, second), 4) == 0.1429
+
+
+def test_merge_candidates_keeps_best_reading_and_records_alternative():
+    original = make_candidate("ABC123", 10, 10, 110, 50, 0.55, "original")
+    enhanced = make_candidate("ABC128", 11, 10, 111, 50, 0.88, "contrast_enhanced")
+
+    merged = merge_candidates([original, enhanced])
+
+    assert len(merged) == 1
+    assert merged[0]["text"] == "ABC128"
+    assert merged[0]["alternative_texts"] == ["ABC123"]
+    assert merged[0]["recognition_pass"] == "contrast_enhanced"
+
+
+def test_merge_candidates_keeps_separate_plates():
+    first = make_candidate("ABC123", 10, 10, 110, 50, 0.8, "original")
+    second = make_candidate("XYZ789", 300, 200, 400, 240, 0.8, "original")
+
+    assert len(merge_candidates([first, second])) == 2
+
+
+def test_enhancement_preserves_image_shape_and_type():
+    frame = np.full((120, 240, 3), 110, dtype=np.uint8)
+    enhanced = enhance_for_retry(frame)
+
+    assert enhanced.shape == frame.shape
+    assert enhanced.dtype == np.uint8
