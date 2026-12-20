@@ -250,6 +250,19 @@ function createPlateCard(plate, index) {
     createScore('Character recognition', plate.character_score)
   );
 
+  const country = document.createElement('div');
+  country.className = 'plate-location';
+
+  if (plate.country_hint) {
+    country.textContent = 'Visible country: ' + plate.country_hint +
+      (plate.country_text ? ' · Label: ' + plate.country_text : '') +
+      (typeof plate.country_score === 'number'
+        ? ' · ' + confidenceLabel(plate.country_score)
+        : '');
+  } else {
+    country.textContent = 'Visible country: not read from plate text';
+  }
+
   const region = document.createElement('div');
   region.className = 'plate-location';
   if (plate.region_hint) {
@@ -288,9 +301,9 @@ function createPlateCard(plate, index) {
     alternativeValues.textContent = alternatives.join(' · ');
 
     alternativeLine.append(alternativeLabel, alternativeValues);
-    card.append(top, text, scores, region, alternativeLine, location);
+    card.append(top, text, scores, country, region, alternativeLine, location);
   } else {
-    card.append(top, text, scores, region, location);
+    card.append(top, text, scores, country, region, location);
   }
   return card;
 }
@@ -383,6 +396,8 @@ function resultText() {
       ': ' + text +
       '\nDetection score: ' + confidenceLabel(plate.detection_score) +
       '\nCharacter score: ' + confidenceLabel(plate.character_score) +
+      '\nCountry: ' + (plate.country_hint || 'Not read from visible plate text') +
+      (plate.country_text ? ' (' + plate.country_text + ')' : '') +
       '\nRegion: ' + (plate.region_hint || 'Not read from visible plate text') +
       (plate.city_hint ? ' (' + plate.city_hint + ')' : '') +
       '\nHuman verification required';
