@@ -12,6 +12,7 @@ from typing import Any
 import cv2
 import numpy as np
 from fast_alpr import ALPR
+from rapidocr import RapidOCR
 from fastapi import FastAPI, File, Header, HTTPException, UploadFile
 from PIL import Image, ImageOps, UnidentifiedImageError
 
@@ -23,7 +24,9 @@ DEFAULT_OCR_MODEL = "cct-s-v2-global-model"
 Image.MAX_IMAGE_PIXELS = MAX_IMAGE_PIXELS
 
 _engine: ALPR | None = None
+_region_ocr: RapidOCR | None = None
 _engine_lock = threading.Lock()
+_region_ocr_lock = threading.Lock()
 _inference_lock = threading.Lock()
 
 
@@ -86,6 +89,152 @@ def normalize_plate_text(value: Any) -> str:
         for character in str(value or "").strip().upper()
         if character.isalnum()
     )
+
+
+REGION_LABELS = (
+    ("KHYBERPAKHTUNKHWA", "Khyber Pakhtunkhwa", None),
+    ("AZADJAMMUKASHMIR", "Azad Jammu and Kashmir", None),
+    ("GILGITBALTISTAN", "Gilgit-Baltistan", None),
+    ("BALOCHISTAN", "Balochistan", None),
+    ("PESHAWAR", "Khyber Pakhtunkhwa", "Peshawar"),
+    ("KARACHI", "Sindh", "Karachi"),
+    ("QUETTA", "Balochistan", "Quetta"),
+    ("LAHORE", "Punjab", "Lahore"),
+    ("MULTAN", "Punjab", "Multan"),
+    ("MUZAFFARABAD", "Azad Jammu and Kashmir", "Muzaffarabad"),
+    ("ISLAMABAD", "Islamabad Capital Territory", "Islamabad"),
+    ("SINDH", "Sindh", None),
+    ("PUNJAB", "Punjab", None),
+    ("GILGIT", "Gilgit-Baltistan", "Gilgit"),
+)
+
+
+def normalize_region_text(value: Any) -> str:
+    return re.sub(r"[^A-Z]", "", str(value or "").upper())
+
+
+def match_region_label(texts: list[str]) -> dict[str, Any] | None:
+    matches: list[tuple[str, str | None, str, int]] = []
+
+    for index, raw_text in enumerate(texts):
+        normalized = normalize_region_text(raw_text)
+
+        if not normalized:
+            continue
+
+        for marker, region, city in REGION_LABELS:
+            if marker in normalized:
+                matches.append((region, city, str(raw_text), index))
+
+    regions = {item[0] for item in matches}
+
+    if len(regions) != 1:
+        return None
+
+    region = next(iter(regions))
+    region_matches = [item for item in matches if item[0] == region]
+    city = next((item[1] for item in region_matches if item[1]), None)
+    matched = region_matches[0]
+
+    return {
+        "region_hint": region,
+        "city_hint": city,
+        "matched_text": matched[2],
+        "match_index": matched[3],
+    }
+
+
+def get_region_ocr() -> RapidOCR:
+    global _region_ocr
+
+    with _region_ocr_lock:
+        if _region_ocr is None:
+            _region_ocr = RapidOCR(
+                params={
+                    "Det.lang_type": "en",
+                    "Rec.lang_type": "en",
+                }
+            )
+
+        return _region_ocr
+
+
+def read_plate_jurisdiction(
+    frame: np.ndarray,
+    box: dict[str, int],
+) -> dict[str, Any]:
+    height, width = frame.shape[:2]
+    padding_x = max(2, int((box["x2"] - box["x1"]) * 0.04))
+    padding_y = max(2, int((box["y2"] - box["y1"]) * 0.08))
+    x1 = max(0, box["x1"] - padding_x)
+    y1 = max(0, box["y1"] - padding_y)
+    x2 = min(width, box["x2"] + padding_x)
+    y2 = min(height, box["y2"] + padding_y)
+    crop = frame[y1:y2, x1:x2]
+
+    if crop.size == 0:
+        return {
+            "region_hint": None,
+            "city_hint": None,
+            "region_score": None,
+            "region_source": "plate_crop_unavailable",
+            "region_texts": [],
+        }
+
+    longest_side = max(crop.shape[:2])
+    if longest_side < 640:
+        scale = min(3.0, 640 / longest_side)
+        crop = cv2.resize(
+            crop,
+            None,
+            fx=scale,
+            fy=scale,
+            interpolation=cv2.INTER_CUBIC,
+        )
+
+    result = get_region_ocr()(crop)
+    texts = [str(value) for value in (getattr(result, "txts", None) or ())]
+    scores = list(getattr(result, "scores", None) or ())
+    match = match_region_label(texts)
+
+    if not match:
+        return {
+            "region_hint": None,
+            "city_hint": None,
+            "region_score": None,
+            "region_source": "not_found_in_plate_text",
+            "region_texts": texts[:12],
+        }
+
+    match_index = match["match_index"]
+    score = scores[match_index] if match_index < len(scores) else None
+
+    return {
+        "region_hint": match["region_hint"],
+        "city_hint": match["city_hint"],
+        "region_score": confidence_value(score),
+        "region_source": "separate_plate_text_ocr",
+        "region_texts": texts[:12],
+    }
+
+
+def annotate_region_labels(
+    frame: np.ndarray,
+    candidates: list[dict[str, Any]],
+) -> None:
+    for candidate in candidates:
+        try:
+            candidate.update(read_plate_jurisdiction(frame, candidate["box"]))
+        except Exception:
+            candidate.update(
+                {
+                    "region_hint": None,
+                    "city_hint": None,
+                    "region_score": None,
+                    "region_source": "ocr_unavailable",
+                    "region_texts": [],
+                }
+            )
 
 
 def decode_image(image_bytes: bytes) -> tuple[np.ndarray, int, int]:
@@ -228,8 +377,13 @@ def predictions_to_candidates(
                 "raw_text": raw_text,
                 "detection_score": confidence_value(detection.confidence),
                 "character_score": confidence_value(ocr.confidence) if ocr else None,
-                "region_hint": ocr.region if ocr else None,
-                "region_score": confidence_value(ocr.region_confidence) if ocr else None,
+                "region_hint": None,
+                "city_hint": None,
+                "region_score": None,
+                "region_source": "not_found_in_plate_text",
+                "region_texts": [],
+                "model_region_hint": ocr.region if ocr else None,
+                "model_region_score": confidence_value(ocr.region_confidence) if ocr else None,
                 "box": box_to_dict(detection.bounding_box, width, height),
                 "recognition_pass": pass_name,
                 "alternative_texts": [],
@@ -333,7 +487,10 @@ def run_recognition(
             )
             passes.append("contrast_enhanced")
 
-    return merge_candidates(candidates), passes
+        merged = merge_candidates(candidates)
+        annotate_region_labels(frame, merged)
+
+    return merged, passes
 
 
 @app.get("/")
@@ -354,6 +511,7 @@ async def health() -> dict[str, Any]:
         "model_loaded": _engine is not None,
         "detector_model": detector_model,
         "ocr_model": ocr_model,
+        "region_ocr_model": "RapidOCR English PP-OCRv6 small",
         "enhanced_retry_enabled": env_bool("ANPR_ENABLE_ENHANCED_RETRY", True),
     }
 
