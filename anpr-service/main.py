@@ -1,4 +1,5 @@
 import asyncio
+import logging
 import os
 import re
 import secrets
@@ -23,6 +24,8 @@ DEFAULT_DETECTOR_MODEL = "yolo-v9-s-608-license-plate-end2end"
 DEFAULT_OCR_MODEL = "cct-s-v2-global-model"
 
 Image.MAX_IMAGE_PIXELS = MAX_IMAGE_PIXELS
+
+logger = logging.getLogger(__name__)
 
 _engine: ALPR | None = None
 _region_ocr: RapidOCR | None = None
@@ -290,11 +293,7 @@ def read_plate_jurisdiction(
         urdu_scores = list(getattr(urdu_result, "scores", None) or ())
         urdu_ocr_status = "ok"
     except Exception:
-        warnings.warn(
-            "Urdu jurisdiction OCR could not run; country labels may be unavailable.",
-            RuntimeWarning,
-            stacklevel=2,
-        )
+        logger.exception("Urdu jurisdiction OCR failed.")
         urdu_texts = []
         urdu_scores = []
         urdu_ocr_status = "unavailable"
@@ -361,6 +360,7 @@ def annotate_region_labels(
         try:
             candidate.update(read_plate_jurisdiction(frame, candidate["box"]))
         except Exception:
+            logger.exception("Plate jurisdiction OCR failed.")
             candidate.update(
                 {
                     "region_hint": None,
@@ -368,6 +368,12 @@ def annotate_region_labels(
                     "region_score": None,
                     "region_source": "ocr_unavailable",
                     "region_texts": [],
+                    "country_hint": None,
+                    "country_score": None,
+                    "country_source": "ocr_unavailable",
+                    "country_text": None,
+                    "urdu_texts": [],
+                    "urdu_ocr_status": "unavailable",
                 }
             )
 
