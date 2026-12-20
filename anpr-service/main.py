@@ -3,6 +3,7 @@ import os
 import re
 import secrets
 import threading
+import warnings
 from contextlib import asynccontextmanager
 from io import BytesIO
 from statistics import fmean
@@ -16,6 +17,8 @@ from PIL import Image, ImageOps, UnidentifiedImageError
 
 MAX_UPLOAD_BYTES = 4 * 1024 * 1024
 MAX_IMAGE_PIXELS = 30_000_000
+DEFAULT_DETECTOR_MODEL = "yolo-v9-s-608-license-plate-end2end"
+DEFAULT_OCR_MODEL = "cct-s-v2-global-model"
 
 Image.MAX_IMAGE_PIXELS = MAX_IMAGE_PIXELS
 
@@ -24,22 +27,34 @@ _engine_lock = threading.Lock()
 _inference_lock = threading.Lock()
 
 
+def env_bool(name: str, default: bool) -> bool:
+    value = os.getenv(name)
+
+    if value is None:
+        return default
+
+    return value.strip().lower() in {"1", "true", "yes", "on"}
+
+
+def model_names() -> tuple[str, str]:
+    return (
+        os.getenv("ANPR_DETECTOR_MODEL", DEFAULT_DETECTOR_MODEL),
+        os.getenv("ANPR_OCR_MODEL", DEFAULT_OCR_MODEL),
+    )
+
+
 def get_engine() -> ALPR:
     global _engine
 
     with _engine_lock:
         if _engine is None:
-            detector_model = os.getenv(
-                "ANPR_DETECTOR_MODEL",
-                "yolo-v9-s-608-license-plate-end2end",
-            )
-            ocr_model = os.getenv(
-                "ANPR_OCR_MODEL",
-                "cct-s-v2-global-model",
-            )
+            detector_model, ocr_model = model_names()
             detector_confidence = float(
                 os.getenv("ANPR_DETECTOR_CONFIDENCE", "0.35")
             )
+
+            if not 0 < detector_confidence < 1:
+                raise ValueError("ANPR_DETECTOR_CONFIDENCE must be between 0 and 1.")
 
             _engine = ALPR(
                 detector_model=detector_model,
@@ -59,34 +74,50 @@ async def lifespan(_: FastAPI):
 
 app = FastAPI(
     title="Number Plate Recognition API",
-    version="0.1.0",
+    version="0.2.0",
     lifespan=lifespan,
 )
 
 
+def normalize_plate_text(value: Any) -> str:
+    """Remove separators while keeping Unicode letters and digits."""
+    return "".join(
+        character
+        for character in str(value or "").strip().upper()
+        if character.isalnum()
+    )
+
+
 def decode_image(image_bytes: bytes) -> tuple[np.ndarray, int, int]:
     try:
-        with Image.open(BytesIO(image_bytes)) as opened:
-            source_width, source_height = opened.size
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", Image.DecompressionBombWarning)
 
-            if source_width < 80 or source_height < 40:
-                raise HTTPException(
-                    status_code=422,
-                    detail="The image is too small to inspect reliably.",
-                )
+            with Image.open(BytesIO(image_bytes)) as opened:
+                image = ImageOps.exif_transpose(opened)
 
-            if source_width * source_height > MAX_IMAGE_PIXELS:
-                raise HTTPException(
-                    status_code=413,
-                    detail="The image dimensions are too large. Please use a smaller image.",
-                )
+                if image.width < 80 or image.height < 40:
+                    raise HTTPException(
+                        status_code=422,
+                        detail="The image is too small to inspect reliably.",
+                    )
 
-            image = ImageOps.exif_transpose(opened)
-            width, height = image.size
-            rgb = np.asarray(image.convert("RGB"))
+                if image.width * image.height > MAX_IMAGE_PIXELS:
+                    raise HTTPException(
+                        status_code=413,
+                        detail="The image dimensions are too large. Please use a smaller image.",
+                    )
+
+                width, height = image.size
+                rgb = np.asarray(image.convert("RGB"))
     except HTTPException:
         raise
-    except (UnidentifiedImageError, OSError, Image.DecompressionBombError) as exc:
+    except (
+        UnidentifiedImageError,
+        OSError,
+        Image.DecompressionBombError,
+        Image.DecompressionBombWarning,
+    ) as exc:
         raise HTTPException(
             status_code=400,
             detail="The uploaded file is not a readable image.",
@@ -101,48 +132,208 @@ def confidence_value(value: Any) -> float | None:
         return None
 
     if isinstance(value, (list, tuple, np.ndarray)):
-        values = [float(item) for item in value if item is not None]
+        values = []
+
+        for item in value:
+            try:
+                number = float(item)
+            except (TypeError, ValueError):
+                continue
+
+            if np.isfinite(number):
+                values.append(number)
+
         return round(fmean(values), 4) if values else None
 
     try:
-        return round(float(value), 4)
+        number = float(value)
     except (TypeError, ValueError):
         return None
 
+    return round(number, 4) if np.isfinite(number) else None
 
-def run_recognition(frame: np.ndarray) -> list[dict[str, Any]]:
-    with _inference_lock:
-        results = get_engine().predict(frame)
 
-    plates: list[dict[str, Any]] = []
+def enhance_for_retry(frame: np.ndarray) -> np.ndarray:
+    """Create a same-size contrast and sharpness variant for a second attempt."""
+    lab = cv2.cvtColor(frame, cv2.COLOR_BGR2LAB)
+    lightness, channel_a, channel_b = cv2.split(lab)
+
+    clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
+    improved_lightness = clahe.apply(lightness)
+
+    enhanced = cv2.cvtColor(
+        cv2.merge((improved_lightness, channel_a, channel_b)),
+        cv2.COLOR_LAB2BGR,
+    )
+
+    blurred = cv2.GaussianBlur(enhanced, (0, 0), sigmaX=1.0)
+    sharpened = cv2.addWeighted(enhanced, 1.2, blurred, -0.2, 0)
+    return sharpened
+
+
+def box_to_dict(box: Any, width: int, height: int) -> dict[str, int]:
+    x1 = max(0, min(width, int(round(float(box.x1)))))
+    y1 = max(0, min(height, int(round(float(box.y1)))))
+    x2 = max(0, min(width, int(round(float(box.x2)))))
+    y2 = max(0, min(height, int(round(float(box.y2)))))
+
+    return {"x1": x1, "y1": y1, "x2": x2, "y2": y2}
+
+
+def box_iou(first: dict[str, int], second: dict[str, int]) -> float:
+    left = max(first["x1"], second["x1"])
+    top = max(first["y1"], second["y1"])
+    right = min(first["x2"], second["x2"])
+    bottom = min(first["y2"], second["y2"])
+
+    intersection = max(0, right - left) * max(0, bottom - top)
+    first_area = max(0, first["x2"] - first["x1"]) * max(
+        0, first["y2"] - first["y1"]
+    )
+    second_area = max(0, second["x2"] - second["x1"]) * max(
+        0, second["y2"] - second["y1"]
+    )
+    union = first_area + second_area - intersection
+
+    return intersection / union if union else 0.0
+
+
+def candidate_rank(candidate: dict[str, Any]) -> tuple[bool, float, float]:
+    character_score = candidate["character_score"]
+    detection_score = candidate["detection_score"]
+
+    return (
+        bool(candidate["text"]),
+        character_score if character_score is not None else -1.0,
+        detection_score,
+    )
+
+
+def predictions_to_candidates(
+    results: list[Any],
+    width: int,
+    height: int,
+    pass_name: str,
+) -> list[dict[str, Any]]:
+    candidates: list[dict[str, Any]] = []
 
     for result in results:
         detection = result.detection
-        box = detection.bounding_box
         ocr = result.ocr
-
         raw_text = str(ocr.text or "").strip() if ocr else ""
-        normalized_text = re.sub(r"[^A-Z0-9]", "", raw_text.upper())
-        ocr_score = confidence_value(ocr.confidence) if ocr else None
 
-        plates.append(
+        candidates.append(
             {
-                "text": normalized_text,
+                "text": normalize_plate_text(raw_text),
                 "raw_text": raw_text,
-                "detection_score": round(float(detection.confidence), 4),
-                "character_score": ocr_score,
+                "detection_score": confidence_value(detection.confidence),
+                "character_score": confidence_value(ocr.confidence) if ocr else None,
                 "region_hint": ocr.region if ocr else None,
-                "box": {
-                    "x1": int(box.x1),
-                    "y1": int(box.y1),
-                    "x2": int(box.x2),
-                    "y2": int(box.y2),
-                },
+                "region_score": confidence_value(ocr.region_confidence) if ocr else None,
+                "box": box_to_dict(detection.bounding_box, width, height),
+                "recognition_pass": pass_name,
+                "alternative_texts": [],
                 "human_verification_required": True,
             }
         )
 
-    return plates
+    return candidates
+
+
+def merge_candidates(
+    candidates: list[dict[str, Any]],
+    iou_threshold: float = 0.45,
+) -> list[dict[str, Any]]:
+    merged: list[dict[str, Any]] = []
+
+    for candidate in candidates:
+        match = None
+        best_iou = iou_threshold
+
+        for existing in merged:
+            overlap = box_iou(candidate["box"], existing["box"])
+
+            if overlap >= best_iou:
+                best_iou = overlap
+                match = existing
+
+        if match is None:
+            merged.append(candidate)
+            continue
+
+        readings = []
+        for item in (match, candidate):
+            text = item["text"]
+            if text and text not in readings:
+                readings.append(text)
+
+        previous_rank = candidate_rank(match)
+        incoming_rank = candidate_rank(candidate)
+
+        if incoming_rank > previous_rank:
+            replacement = dict(candidate)
+            replacement["alternative_texts"] = [
+                reading for reading in readings if reading != replacement["text"]
+            ]
+            merged[merged.index(match)] = replacement
+        else:
+            match["alternative_texts"] = [
+                reading for reading in readings if reading != match["text"]
+            ]
+
+    return sorted(
+        merged,
+        key=lambda item: (item["box"]["y1"], item["box"]["x1"]),
+    )
+
+
+def should_retry(candidates: list[dict[str, Any]]) -> bool:
+    if not candidates:
+        return True
+
+    retry_threshold = float(os.getenv("ANPR_RETRY_OCR_CONFIDENCE", "0.60"))
+
+    if not 0 <= retry_threshold <= 1:
+        raise ValueError("ANPR_RETRY_OCR_CONFIDENCE must be between 0 and 1.")
+
+    return any(
+        not item["text"]
+        or item["character_score"] is None
+        or item["character_score"] < retry_threshold
+        for item in candidates
+    )
+
+
+def run_recognition(
+    frame: np.ndarray,
+) -> tuple[list[dict[str, Any]], list[str]]:
+    height, width = frame.shape[:2]
+
+    with _inference_lock:
+        engine = get_engine()
+        original_results = engine.predict(frame)
+        candidates = predictions_to_candidates(
+            original_results,
+            width,
+            height,
+            "original",
+        )
+        passes = ["original"]
+
+        if env_bool("ANPR_ENABLE_ENHANCED_RETRY", True) and should_retry(candidates):
+            enhanced_frame = enhance_for_retry(frame)
+            enhanced_results = engine.predict(enhanced_frame)
+            candidates.extend(
+                predictions_to_candidates(
+                    enhanced_results,
+                    width,
+                    height,
+                    "contrast_enhanced",
+                )
+            )
+            passes.append("contrast_enhanced")
+
+    return merge_candidates(candidates), passes
 
 
 @app.get("/")
@@ -156,17 +347,14 @@ async def root() -> dict[str, str]:
 
 @app.get("/health")
 async def health() -> dict[str, Any]:
+    detector_model, ocr_model = model_names()
+
     return {
         "ok": True,
         "model_loaded": _engine is not None,
-        "detector_model": os.getenv(
-            "ANPR_DETECTOR_MODEL",
-            "yolo-v9-s-608-license-plate-end2end",
-        ),
-        "ocr_model": os.getenv(
-            "ANPR_OCR_MODEL",
-            "cct-s-v2-global-model",
-        ),
+        "detector_model": detector_model,
+        "ocr_model": ocr_model,
+        "enhanced_retry_enabled": env_bool("ANPR_ENABLE_ENHANCED_RETRY", True),
     }
 
 
@@ -208,7 +396,7 @@ async def recognize(
     frame, width, height = decode_image(image_bytes)
 
     try:
-        plates = await asyncio.to_thread(run_recognition, frame)
+        plates, passes = await asyncio.to_thread(run_recognition, frame)
     except Exception as exc:
         raise HTTPException(
             status_code=503,
@@ -219,6 +407,7 @@ async def recognize(
         "engine": "self-hosted-fast-alpr",
         "image": {"width": width, "height": height},
         "plate_count": len(plates),
+        "inference_passes": passes,
         "plates": plates,
         "decision": "human_review_required",
     }
