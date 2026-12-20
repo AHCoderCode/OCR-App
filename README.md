@@ -1,45 +1,53 @@
 # Number Plate Reader
 
-A Vite frontend with a self-hosted Python number-plate detection and recognition service.
+A Vite web interface and a Python Automatic Number Plate Recognition (ANPR) API.
 
-## Current architecture
+## Project layout
 
-- The browser uploads a JPG, PNG, or WebP vehicle image to \`/api/anpr\`.
-- The Vercel Edge route forwards it to the private Python service.
-- The Python service runs FastALPR with ONNX Runtime and returns detected plate text, model scores, and image coordinates.
-- The browser highlights detected regions and displays the readings for manual checking.
+- `src/`: browser interface for image upload, preview, highlighted detections, results, and export.
+- `api/anpr.js`: same-origin Vercel proxy. It keeps the private backend API key out of browser code.
+- `anpr-service/`: Python FastAPI service, recognition pipeline, model configuration, and tests.
 
-The OCR.space document endpoint has been retired on this branch. The new service does not use an OCR-space API key.
+## Recognition pipeline
 
-## Models
+The first version integrates FastALPR with ONNX Runtime:
 
-- Plate detector: \`yolo-v9-s-608-license-plate-end2end\`
-- Plate OCR: \`cct-s-v2-global-model\`
+- Detector: `yolo-v9-s-608-license-plate-end2end`.
+- Plate OCR: `cct-s-v2-global-model`.
+- CPU inference.
+- Original-image recognition followed, when needed, by a contrast-enhanced and lightly sharpened retry.
+- Overlapping detections are merged. Different readings are returned as alternatives for visual comparison.
 
-The 608 detector is a higher-resolution option for detecting smaller plates. Published model evaluation numbers are dataset-specific and are not a guarantee for a particular camera, country, vehicle, angle, or lighting condition.
+This is an initial self-hosted pipeline using pretrained model packages. It is not yet a model trained by this repository or validated for every Pakistani plate format or difficult camera angle. See [the ANPR service README](anpr-service/README.md) for setup, tests, API details, and limitations.
 
 ## Run the frontend
 
-\`\`\`powershell
+```powershell
 npm.cmd install
 npm.cmd run dev
-\`\`\`
+```
 
-The frontend expects the backend to be connected through the Vercel API route. Without the Vercel environment variables, the UI will return a clear setup error.
+The browser calls `/api/anpr`. The Python backend must be running and connected before scans can return recognition results. The current Vercel preview is a frontend build; the Python service has not been deployed.
 
-## Backend setup
+## Run and test the Python service locally
 
-See [anpr-service/README.md](anpr-service/README.md) for Python 3.12 local setup, Docker deployment, required environment variables, and connecting the service to Vercel.
+See [anpr-service/README.md](anpr-service/README.md). In brief, use Python 3.12, install `anpr-service/requirements-dev.txt`, run `pytest -q tests` from `anpr-service`, then start the FastAPI service.
 
-Set the following server-side Vercel environment variables after deploying the Python service:
+## Connect a hosted backend later
 
-- \`ANPR_API_URL\`: backend base URL, without the \`/recognize\` path.
-- \`ANPR_API_KEY\`: the same private shared secret configured on the backend.
+When a backend host has been selected, configure these server-side Vercel environment variables:
 
-## Important limitations
+- `ANPR_API_URL`: backend base URL, without `/recognize`.
+- `ANPR_API_KEY`: the same private key configured on the Python service.
 
-This repository is an engineering prototype, not a certified security product. OCR reads characters; it does not verify registration, authenticity, ownership, or whether a physical plate is forged. Every reading must be checked against the image and independently verified before any access decision.
+The browser only calls the same-origin `/api/anpr` route. Never put the shared secret in frontend code.
 
-Before real-world use, validate on a consented dataset from the target location. Measure exact full-plate accuracy, missed detections, false detections, and results across day/night, rain, glare, blur, distance, and viewing angles. Do not describe the system as error-free or unlimited: throughput depends on the server capacity and availability.
+## Accuracy, privacy, and use
 
-Review the license and terms for each model weight and dataset before commercial deployment.
+OCR reads characters; it does not verify registration, authenticity, ownership, or access permission. Model scores are not probabilities of a correct full-plate reading. Always check readings against the image and independently verify them before consequential decisions.
+
+Use only images you are authorized to process. Before operational use, evaluate on a consented and properly licensed dataset from the actual target cameras and plate formats. Measure exact full-plate accuracy, missed detections, false detections, and performance across lighting, distance, blur, glare, and viewing angles. A zero-error guarantee is not realistic.
+
+Local inference avoids an OCR vendor's per-image API charge, but still uses local hardware and electricity. Public always-on service requires an online host with finite capacity. No literal infinite request volume is promised.
+
+The existing production `main` branch has not been changed. Keep this work on `feature/number-plate-recognition` until it has been tested.
