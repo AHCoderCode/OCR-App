@@ -67,21 +67,22 @@ app = FastAPI(
 def decode_image(image_bytes: bytes) -> tuple[np.ndarray, int, int]:
     try:
         with Image.open(BytesIO(image_bytes)) as opened:
-            image = ImageOps.exif_transpose(opened)
-            width, height = image.size
+            source_width, source_height = opened.size
 
-            if width < 80 or height < 40:
+            if source_width < 80 or source_height < 40:
                 raise HTTPException(
                     status_code=422,
                     detail="The image is too small to inspect reliably.",
                 )
 
-            if width * height > MAX_IMAGE_PIXELS:
+            if source_width * source_height > MAX_IMAGE_PIXELS:
                 raise HTTPException(
                     status_code=413,
                     detail="The image dimensions are too large. Please use a smaller image.",
                 )
 
+            image = ImageOps.exif_transpose(opened)
+            width, height = image.size
             rgb = np.asarray(image.convert("RGB"))
     except HTTPException:
         raise
