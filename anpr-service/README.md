@@ -5,7 +5,8 @@ This folder contains the Python API and the first image-recognition pipeline for
 ## What the first version does
 
 - Detects plate regions with the configured FastALPR detector.
-- Reads characters from each detected plate with the configured plate OCR model.
+- Reads registration characters with the configured FastALPR plate OCR model.
+- Runs a separate English OCR pass over each detected plate crop to read visible jurisdiction words such as `SINDH` or `PESHAWAR`; it does not guess a province from the serial letters.
 - Runs the original image first.
 - If no plate is found or a reading has a missing/low model score, retries once with same-size CLAHE contrast enhancement and mild sharpening.
 - Merges overlapping detections from both passes and returns different readings as alternatives instead of silently discarding them.
@@ -64,6 +65,7 @@ The defaults are in `.env.example`:
 - `ANPR_DETECTOR_CONFIDENCE`: initial detector threshold.
 - `ANPR_ENABLE_ENHANCED_RETRY`: enable/disable the second image pass.
 - `ANPR_RETRY_OCR_CONFIDENCE`: retry threshold for character model scores.
+- Region text extraction uses RapidOCR's English PP-OCRv6 small models on CPU.
 
 The retry threshold is a development control, not a validated confidence threshold. Model scores are not calibrated probabilities that a full plate reading is correct.
 
@@ -78,7 +80,7 @@ Accepted image types are JPG, PNG, and WebP. The upload limit is 4 MB and the de
 ## Current limitations
 
 - No custom-trained model weights are included yet.
-- No dedicated Pakistani plate-format model has been trained or evaluated.
+- The jurisdiction reader uses general English text OCR and has not yet been validated on a representative Pakistani plate dataset. If no province/city word is legible, the region is returned as unknown rather than trusting the FastALPR model's country guess.
 - The pipeline does not yet perform true four-corner perspective rectification; the detector returns an axis-aligned plate box.
 - A still image is processed independently; there is no multi-frame voting or tracking.
 - Very small, obscured, damaged, reflective, blurred, or extreme-angle plates may be missed or misread.
