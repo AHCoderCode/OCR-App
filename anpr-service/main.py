@@ -13,7 +13,7 @@ from typing import Any
 import cv2
 import numpy as np
 from fast_alpr import ALPR
-from rapidocr import RapidOCR
+from rapidocr import LangDet, LangRec, ModelType, OCRVersion, RapidOCR
 from fastapi import FastAPI, File, Header, HTTPException, UploadFile
 from PIL import Image, ImageOps, UnidentifiedImageError
 
@@ -226,10 +226,10 @@ def get_urdu_region_ocr() -> RapidOCR:
         if _urdu_region_ocr is None:
             _urdu_region_ocr = RapidOCR(
                 params={
-                    "Det.lang_type": "en",
-                    "Rec.lang_type": "arabic",
-                    "Rec.model_type": "mobile",
-                    "Rec.ocr_version": "PP-OCRv5",
+                    "Det.lang_type": LangDet.EN,
+                    "Rec.lang_type": LangRec.ARABIC,
+                    "Rec.model_type": ModelType.MOBILE,
+                    "Rec.ocr_version": OCRVersion.PPOCRV5,
                 }
             )
 
@@ -290,6 +290,11 @@ def read_plate_jurisdiction(
         urdu_scores = list(getattr(urdu_result, "scores", None) or ())
         urdu_ocr_status = "ok"
     except Exception:
+        warnings.warn(
+            "Urdu jurisdiction OCR could not run; country labels may be unavailable.",
+            RuntimeWarning,
+            stacklevel=2,
+        )
         urdu_texts = []
         urdu_scores = []
         urdu_ocr_status = "unavailable"
