@@ -105,6 +105,7 @@ REGION_LABELS = (
     ("LAHORE", "Punjab", "Lahore"),
     ("MULTAN", "Punjab", "Multan"),
     ("MUZAFFARABAD", "Azad Jammu and Kashmir", "Muzaffarabad"),
+    ("ICT", "Islamabad Capital Territory", "Islamabad"),
     ("ISLAMABAD", "Islamabad Capital Territory", "Islamabad"),
     ("SINDH", "Sindh", None),
     ("PUNJAB", "Punjab", None),
