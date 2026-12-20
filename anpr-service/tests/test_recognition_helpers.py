@@ -4,6 +4,7 @@ from main import (
     box_iou,
     confidence_value,
     enhance_for_retry,
+    match_region_label,
     merge_candidates,
     normalize_plate_text,
 )
@@ -67,3 +68,29 @@ def test_enhancement_preserves_image_shape_and_type():
 
     assert enhanced.shape == frame.shape
     assert enhanced.dtype == np.uint8
+
+
+
+def test_region_label_is_read_from_explicit_plate_text():
+    match = match_region_label(["SHK001", "SINDH"])
+
+    assert match is not None
+    assert match["region_hint"] == "Sindh"
+    assert match["city_hint"] is None
+    assert match["matched_text"] == "SINDH"
+
+
+def test_peshawar_text_maps_to_khyber_pakhtunkhwa():
+    match = match_region_label(["FB1234", "PESHAWAR"])
+
+    assert match is not None
+    assert match["region_hint"] == "Khyber Pakhtunkhwa"
+    assert match["city_hint"] == "Peshawar"
+
+
+def test_plate_serial_alone_does_not_guess_a_region():
+    assert match_region_label(["FB1234", "SHK001"]) is None
+
+
+def test_conflicting_region_labels_are_not_guessed():
+    assert match_region_label(["SINDH", "PUNJAB"]) is None
