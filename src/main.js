@@ -1,4 +1,5 @@
 import './style.css';
+import { runBrowserAnpr } from './anpr/browser-engine.js';
 
 const $ = (id) => document.getElementById(id);
 
@@ -353,26 +354,10 @@ async function recognizePlate() {
   showStatus('Detecting plate regions and reading characters…');
 
   try {
-    const formData = new FormData();
-    formData.append('file', selectedFile, selectedFile.name);
-
-    const response = await fetch('/api/anpr', {
-      method: 'POST',
-      body: formData
+    const result = await runBrowserAnpr(selectedFile, (message) => {
+      $('processingText').textContent = message;
+      showStatus(message);
     });
-
-    const responseText = await response.text();
-    let result = {};
-
-    try {
-      result = responseText ? JSON.parse(responseText) : {};
-    } catch {
-      throw new Error('The recognition service returned an unreadable response.');
-    }
-
-    if (!response.ok) {
-      throw new Error(result.detail || result.error || 'Number-plate recognition failed.');
-    }
 
     renderResults(result);
 
