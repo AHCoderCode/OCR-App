@@ -15,8 +15,10 @@ const URLS = {
 };
 
 const CACHE_DB = 'browser-anpr-model-cache';
-const DB_VERSION = 2;
+const DB_VERSION = 1;
 const STORE = 'models';
+const STATE_DB = 'browser-anpr-session';
+const STATE_VERSION = 1;
 const STATE_STORE = 'session';
 const sessions = new Map();
 let plateConfigPromise;
@@ -58,9 +60,28 @@ function openDb() {
     if (!('indexedDB' in window)) return resolve(null);
     const request = indexedDB.open(CACHE_DB, DB_VERSION);
     request.onupgradeneeded = () => {
+      if (!request.result.objectStoreNames.contains(STORE)) {
+        request.result.createObjectStore(STORE);
+      }
+    };
+    request.onsuccess = () => {
       const db = request.result;
-      if (!db.objectStoreNames.contains(STORE)) db.createObjectStore(STORE);
-      if (!db.objectStoreNames.contains(STATE_STORE)) db.createObjectStore(STATE_STORE);
+      db.onversionchange = () => db.close();
+      resolve(db);
+    };
+    request.onerror = () => resolve(null);
+    request.onblocked = () => resolve(null);
+  });
+}
+
+function openStateDb() {
+  return new Promise((resolve) => {
+    if (!('indexedDB' in window)) return resolve(null);
+    const request = indexedDB.open(STATE_DB, STATE_VERSION);
+    request.onupgradeneeded = () => {
+      if (!request.result.objectStoreNames.contains(STATE_STORE)) {
+        request.result.createObjectStore(STATE_STORE);
+      }
     };
     request.onsuccess = () => {
       const db = request.result;
@@ -127,7 +148,7 @@ async function cacheWrite(key, value) {
 }
 
 export async function saveBrowserState(file, plates = []) {
-  const db = await openDb();
+  const db = await openStateDb();
   if (!db) return false;
 
   try {
@@ -160,7 +181,7 @@ export async function saveBrowserState(file, plates = []) {
 }
 
 export async function restoreBrowserState() {
-  const db = await openDb();
+  const db = await openStateDb();
   if (!db) return null;
   return new Promise((resolve) => {
     const tx = db.transaction(STATE_STORE, 'readonly');
@@ -180,7 +201,7 @@ export async function restoreBrowserState() {
 }
 
 export async function clearBrowserState() {
-  const db = await openDb();
+  const db = await openStateDb();
   if (!db) return;
   await new Promise((resolve) => {
     const tx = db.transaction(STATE_STORE, 'readwrite');
@@ -857,7 +878,7 @@ async function addLabelHints(plate, sourceImage, onStatus) {
     const englishResults = [];
     const urduResults = [];
 
-    for (let index = 0; index < boxes.length && index < 14; index += 1) {
+    for (let index = 0; index < boxes.length && index < 8; index += 1) {
       const line = cropTextLine(crop, boxes[index]);
       if (!line) continue;
 
