@@ -196,7 +196,10 @@ def match_country_label(
         raw_value = str(raw_text)
         normalized = normalize_urdu_label(raw_value)
 
-        if "پاکستان" in normalized:
+        # Arabic-script OCR may render the Urdu letter پ as ب and may
+        # add the Arabic definite article. Accept only complete normalized
+        # label variants observed on Pakistani plates, not substrings.
+        if normalized in {"پاکستان", "الباكستان", "باكستان"}:
             return {
                 "country_hint": "Pakistan",
                 "matched_text": raw_value,
