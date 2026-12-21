@@ -21,6 +21,9 @@ const ALLOWED_TYPES = new Set([
 let selectedFile = null;
 let previewUrl = null;
 let isProcessing = false;
+let isWarming = false;
+let modelsReady = false;
+let warmupPromise = null;
 let lastResults = [];
 let previewVersion = 0;
 let toastTimer = null;
@@ -47,7 +50,7 @@ function setResultSummary(message) {
 
 function setBusy(busy) {
   isProcessing = busy;
-  scanBtn.disabled = busy || !selectedFile;
+  scanBtn.disabled = busy || isWarming || !selectedFile;
   fileInput.disabled = busy;
   dropZone.setAttribute('aria-disabled', busy ? 'true' : 'false');
   $('removeBtn').disabled = busy;
@@ -165,6 +168,42 @@ function drawPreview(plates = []) {
   image.src = previewUrl;
 }
 
+async function startModelWarmup() {
+  if (modelsReady) return true;
+  if (warmupPromise) return warmupPromise;
+
+  isWarming = true;
+  scanBtn.disabled = true;
+  showStatus('Preparing recognition models for this browser. First-time setup is saved for later tests.');
+
+  warmupPromise = import('./anpr/browser-engine.js')
+    .then(({ preloadBrowserAnpr }) => preloadBrowserAnpr((message) => {
+      if (selectedFile && !isProcessing) showStatus(message);
+    }))
+    .then(() => {
+      modelsReady = true;
+      if (selectedFile) {
+        showStatus('Models ready. You can now test images; later scans on this site can reuse them.', 'success');
+      }
+      return true;
+    })
+    .catch((error) => {
+      modelsReady = false;
+      console.warn('Recognition model preparation failed:', error);
+      if (selectedFile) {
+        showStatus('Model preparation failed: ' + (error.message || 'Please check the connection and retry.'), 'error');
+      }
+      return false;
+    })
+    .finally(() => {
+      isWarming = false;
+      warmupPromise = null;
+      scanBtn.disabled = isProcessing || !selectedFile;
+    });
+
+  return warmupPromise;
+}
+
 function handleFile(file) {
   if (!file || isProcessing) return;
 
@@ -192,10 +231,11 @@ function handleFile(file) {
   $('fileSize').textContent = formatSize(file.size);
   fileDetails.classList.remove('hidden');
 
-  scanBtn.disabled = false;
-  showStatus('Image ready. Original image quality will be preserved.', 'success');
+  scanBtn.disabled = !modelsReady;
+  showStatus('Image ready. Preparing the recognition models…', 'success');
   setResultSummary('Ready to recognize');
   drawPreview();
+  startModelWarmup();
 }
 
 function confidenceLabel(value) {
@@ -357,6 +397,10 @@ function renderResults(data) {
 
 async function recognizePlate() {
   if (!selectedFile || isProcessing) return;
+  if (!modelsReady) {
+    const ready = await startModelWarmup();
+    if (!ready || !modelsReady) return;
+  }
 
   clearResults();
   setBusy(true);
