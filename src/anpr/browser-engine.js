@@ -440,6 +440,24 @@ function cropCanvas(source, box) {
   return canvas;
 }
 
+function deskewLabelCrop(source, degrees = 8) {
+  const radians = degrees * Math.PI / 180;
+  const width = Math.ceil(
+    Math.abs(source.width * Math.cos(radians)) +
+    Math.abs(source.height * Math.sin(radians))
+  );
+  const height = Math.ceil(
+    Math.abs(source.width * Math.sin(radians)) +
+    Math.abs(source.height * Math.cos(radians))
+  );
+  const canvas = canvasOf(width, height);
+  const context = canvas.getContext('2d', { willReadFrequently: true });
+  context.translate(width / 2, height / 2);
+  context.rotate(radians);
+  context.drawImage(source, -source.width / 2, -source.height / 2);
+  return canvas;
+}
+
 function makePlateOcrInput(crop, config) {
   const width = Number(config.img_width);
   const height = Number(config.img_height);
@@ -685,10 +703,10 @@ async function addLabelHints(plate, sourceImage, onStatus) {
   // Keeping the large registration-number row out prevents it being reported
   // as unrelated nearby text.
   const regionCrop = cropCanvas(sourceImage, {
-    x1: plate.box.x1 + width * 0.22,
-    y1: plate.box.y1 + height * 0.60,
-    x2: plate.box.x2 - width * 0.015,
-    y2: plate.box.y1 + height * 0.86
+    x1: plate.box.x1 + width * 0.18,
+    y1: plate.box.y1 + height * 0.56,
+    x2: plate.box.x2 - width * 0.005,
+    y2: plate.box.y1 + height * 0.94
   });
   const badgeCrop = cropCanvas(sourceImage, {
     x1: plate.box.x1 + width * 0.31,
@@ -707,10 +725,16 @@ async function addLabelHints(plate, sourceImage, onStatus) {
     onStatus?.('Reading the regional line and nearby vehicle text…');
     const results = await Promise.all([
       regionCrop
-        ? recognizeLabelLine(regionCrop, 'english', onStatus).catch(() => null)
+        ? recognizeLabelLine(deskewLabelCrop(regionCrop), 'english', onStatus).catch((error) => {
+            console.warn('Regional line OCR failed:', error);
+            return null;
+          })
         : Promise.resolve(null),
       badgeCrop
-        ? recognizeLabelLine(badgeCrop, 'english', onStatus).catch(() => null)
+        ? recognizeLabelLine(deskewLabelCrop(badgeCrop), 'english', onStatus).catch((error) => {
+            console.warn('Vehicle badge OCR failed:', error);
+            return null;
+          })
         : Promise.resolve(null),
       countryCrop
         ? recognizeLabelLine(countryCrop, 'english', onStatus).catch(() => null)
