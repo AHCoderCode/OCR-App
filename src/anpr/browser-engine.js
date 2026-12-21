@@ -738,12 +738,16 @@ async function addLabelHints(plate, sourceImage, onStatus) {
   );
 
   // This crop excludes the registration number and reads the separate badge.
-  const badgeCrop = cropCanvas(sourceImage, {
-    x1: plate.box.x1 + width * 0.37,
-    y1: plate.box.y1 + height * 0.83,
-    x2: plate.box.x1 + width * 0.83,
-    y2: Math.min(sourceImage.height, plate.box.y1 + height * 1.04)
-  });
+  const badgeLeft = plate.box.x1 + width * 0.39;
+  const badgeRight = plate.box.x1 + width * 0.83;
+  const badgeCrop = cropAffine(
+    sourceImage,
+    { x: badgeLeft, y: plate.box.y1 + height * 0.86 },
+    { x: badgeRight, y: plate.box.y1 + height * 0.77 },
+    { x: badgeLeft, y: Math.min(sourceImage.height, plate.box.y1 + height * 1.02) },
+    240,
+    72
+  );
 
   const countryCrop = cropCanvas(sourceImage, {
     x1: plate.box.x1 + width * 0.02,
