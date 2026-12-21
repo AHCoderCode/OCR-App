@@ -23,12 +23,13 @@ dist-ssr
 *.sln
 *.sw?
 
-# Python environments
+# Python environments and generated files
 .venv/
 .venv-ocr/
 venv/
 __pycache__/
 *.py[cod]
+.pytest_cache/
 
 # Environment variables and API secrets
 .env
@@ -36,4 +37,6 @@ __pycache__/
 !.env.example
 server/.env
 .vercel
-.env*
+
+# Keep example environment files tracked
+!.env.example
