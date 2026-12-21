@@ -42,7 +42,10 @@ const URDU_PAKISTAN = ['پاکستان', 'الباكستان', 'باكستان']
 function configureRuntime() {
   if (ortReady) return;
   ort.env.logLevel = 'error';
-  ort.env.wasm.numThreads = 1;
+  const cores = Number(navigator.hardwareConcurrency || 1);
+  ort.env.wasm.numThreads = window.crossOriginIsolated
+    ? Math.max(1, Math.min(4, cores))
+    : 1;
   ort.env.wasm.proxy = false;
   ort.env.wasm.wasmPaths = 'https://cdn.jsdelivr.net/npm/onnxruntime-web@1.31.1/dist/';
   ortReady = true;
@@ -106,10 +109,32 @@ async function getSession(url, label, onStatus) {
   const pending = (async () => {
     configureRuntime();
     const bytes = await downloadBytes(url, label, onStatus);
-    return ort.InferenceSession.create(new Uint8Array(bytes), {
-      executionProviders: ['wasm'],
+    const options = {
       graphOptimizationLevel: 'all',
       enableCpuMemArena: true
+    };
+
+    if (navigator.gpu?.requestAdapter) {
+      try {
+        const adapter = await navigator.gpu.requestAdapter();
+        if (adapter) {
+          try {
+            return await ort.InferenceSession.create(new Uint8Array(bytes), {
+              ...options,
+              executionProviders: ['webgpu', 'wasm']
+            });
+          } catch (error) {
+            console.warn('WebGPU session unavailable; using WebAssembly.', error);
+          }
+        }
+      } catch (error) {
+        console.warn('WebGPU adapter unavailable; using WebAssembly.', error);
+      }
+    }
+
+    return ort.InferenceSession.create(new Uint8Array(bytes), {
+      ...options,
+      executionProviders: ['wasm']
     });
   })();
   sessions.set(url, pending);
@@ -127,14 +152,23 @@ async function loadPlateConfig(onStatus) {
       let lastError;
       for (const url of URLS.plateConfigs) {
         try {
-          let response;
-          try {
-            response = await fetch(url, { mode: 'cors', credentials: 'omit' });
-          } catch (error) {
-            throw new Error('Plate OCR configuration could not be downloaded. The model host or your network blocked the browser request.');
+          const cacheKey = 'config:' + url;
+          const cached = await cacheRead(cacheKey);
+          let configText;
+          if (cached) {
+            configText = new TextDecoder().decode(cached);
+          } else {
+            let response;
+            try {
+              response = await fetch(url, { mode: 'cors', credentials: 'omit' });
+            } catch (error) {
+              throw new Error('Plate OCR configuration could not be downloaded. The model host or your network blocked the browser request.');
+            }
+            if (!response.ok) throw new Error('Plate OCR configuration download failed (' + response.status + ').');
+            configText = await response.text();
+            await cacheWrite(cacheKey, new TextEncoder().encode(configText).buffer);
           }
-          if (!response.ok) throw new Error('Plate OCR configuration download failed (' + response.status + ').');
-          const config = parseYaml(await response.text());
+          const config = parseYaml(configText);
           if (!config?.alphabet || !config?.img_height || !config?.img_width || !config?.max_plate_slots) {
             throw new Error('Plate OCR configuration is incomplete.');
           }
@@ -408,12 +442,31 @@ function makeTextDetectorInput(image) {
 
 function findTextComponents(data, outWidth, outHeight, inputWidth, inputHeight) {
   const total = outWidth * outHeight;
+  const binary = new Uint8Array(total);
+  for (let i = 0; i < total; i += 1) {
+    if (Number(data[i]) > 0.3) binary[i] = 1;
+  }
+
+  const dilated = new Uint8Array(total);
+  for (let y = 0; y < outHeight; y += 1) {
+    for (let x = 0; x < outWidth; x += 1) {
+      const index = y * outWidth + x;
+      if (!binary[index]) continue;
+      dilated[index] = 1;
+      if (x + 1 < outWidth) dilated[index + 1] = 1;
+      if (y + 1 < outHeight) dilated[index + outWidth] = 1;
+      if (x + 1 < outWidth && y + 1 < outHeight) {
+        dilated[index + outWidth + 1] = 1;
+      }
+    }
+  }
+
   const visited = new Uint8Array(total);
   const queue = new Int32Array(total);
   const components = [];
 
   for (let start = 0; start < total && components.length < 100; start += 1) {
-    if (visited[start] || Number(data[start]) <= 0.3) continue;
+    if (visited[start] || !dilated[start]) continue;
 
     let head = 0;
     let tail = 0;
@@ -444,7 +497,7 @@ function findTextComponents(data, outWidth, outHeight, inputWidth, inputHeight) 
           const ny = y + dy;
           if (nx < 0 || ny < 0 || nx >= outWidth || ny >= outHeight) continue;
           const next = ny * outWidth + nx;
-          if (!visited[next] && Number(data[next]) > 0.3) {
+          if (!visited[next] && dilated[next]) {
             visited[next] = 1;
             queue[tail++] = next;
           }
@@ -455,24 +508,28 @@ function findTextComponents(data, outWidth, outHeight, inputWidth, inputHeight) 
     const width = maxX - minX + 1;
     const height = maxY - minY + 1;
     if (area < 8 || width < 3 || height < 3) continue;
-    const score = sum / Math.max(area, width * height * 0.72);
+
+    const score = sum / Math.max(1, area);
     if (score < 0.5) continue;
 
-    const margin = Math.max(2, Math.round(Math.min(width, height) * 0.22));
+    const marginX = Math.max(2, Math.round(height * 0.35));
+    const marginY = Math.max(2, Math.round(height * 0.3));
     const sx = inputWidth / outWidth;
     const sy = inputHeight / outHeight;
     components.push({
-      x1: Math.max(0, Math.floor((minX - margin) * sx)),
-      y1: Math.max(0, Math.floor((minY - margin) * sy)),
-      x2: Math.min(inputWidth, Math.ceil((maxX + 1 + margin) * sx)),
-      y2: Math.min(inputHeight, Math.ceil((maxY + 1 + margin) * sy)),
+      x1: Math.max(0, Math.floor((minX - marginX) * sx)),
+      y1: Math.max(0, Math.floor((minY - marginY) * sy)),
+      x2: Math.min(inputWidth, Math.ceil((maxX + 1 + marginX) * sx)),
+      y2: Math.min(inputHeight, Math.ceil((maxY + 1 + marginY) * sy)),
       score
     });
   }
 
-  return components.sort((a, b) => a.y1 - b.y1 || a.x1 - b.x1).slice(0, 30);
+  return components
+    .sort((a, b) => b.score - a.score || a.y1 - b.y1 || a.x1 - b.x1)
+    .slice(0, 60)
+    .sort((a, b) => a.y1 - b.y1 || a.x1 - b.x1);
 }
-
 function groupTextLineBoxes(boxes) {
   const ordered = [...boxes].sort((a, b) =>
     ((a.y1 + a.y2) / 2) - ((b.y1 + b.y2) / 2) || a.x1 - b.x1
@@ -675,9 +732,9 @@ function isPakistanText(text) {
 async function addLabelHints(plate, sourceImage, onStatus) {
   const plateWidth = plate.box.x2 - plate.box.x1;
   const plateHeight = plate.box.y2 - plate.box.y1;
-  const paddingX = Math.max(4, Math.round(plateWidth * 0.08));
-  const paddingTop = Math.max(3, Math.round(plateHeight * 0.08));
-  const paddingBottom = Math.max(8, Math.round(plateHeight * 0.35));
+  const paddingX = Math.max(10, Math.round(plateWidth * 0.45));
+  const paddingTop = Math.max(10, Math.round(plateHeight * 0.45));
+  const paddingBottom = Math.max(24, Math.round(plateHeight * 1.35));
   const searchBox = {
     x1: Math.max(0, plate.box.x1 - paddingX),
     y1: Math.max(0, plate.box.y1 - paddingTop),
@@ -692,7 +749,7 @@ async function addLabelHints(plate, sourceImage, onStatus) {
     const englishResults = [];
     const urduResults = [];
 
-    for (let index = 0; index < boxes.length && index < 24; index += 1) {
+    for (let index = 0; index < boxes.length && index < 14; index += 1) {
       const line = cropTextLine(crop, boxes[index]);
       if (!line) continue;
 
@@ -709,10 +766,29 @@ async function addLabelHints(plate, sourceImage, onStatus) {
       }
     }
 
-    const all = [...englishResults, ...urduResults].sort(
+    const plateKey = normalizeLatin(plate.text);
+    const uniqueByText = new Map();
+    const all = [...englishResults, ...urduResults]
+      .sort((a, b) => a.line_index - b.line_index || b.score - a.score)
+      .filter((item) => {
+        const value = String(item.text || '').trim();
+        const latinKey = normalizeLatin(value);
+        const exactKey = value.normalize('NFKC').replace(/\\s+/g, ' ').toUpperCase();
+        if (!value || (plateKey && latinKey &&
+          (latinKey === plateKey || (latinKey.length >= 3 && plateKey.includes(latinKey))))) {
+          return false;
+        }
+        const key = latinKey || exactKey;
+        const previous = uniqueByText.get(key);
+        if (!previous || item.score > previous.score) {
+          uniqueByText.set(key, item);
+        }
+        return false;
+      });
+    const uniqueVisible = [...uniqueByText.values()].sort(
       (a, b) => a.line_index - b.line_index || b.score - a.score
     );
-    const pakistan = all.find((item) => isPakistanText(item.text));
+    const pakistan = uniqueVisible.find((item) => isPakistanText(item.text));
 
     if (pakistan) {
       plate.country_hint = 'Pakistan';
@@ -731,7 +807,7 @@ async function addLabelHints(plate, sourceImage, onStatus) {
       plate.region_text = regionMatch.matched_text;
     }
 
-    plate.visible_texts = all.map((item) => ({
+    plate.visible_texts = uniqueVisible.map((item) => ({
       text: item.text,
       language: item.language,
       score: item.score
@@ -793,6 +869,32 @@ async function runRecognitionPass(image, config, onStatus) {
     });
   }
   return results;
+}
+
+export async function preloadBrowserAnpr(onStatus = () => {}) {
+  onStatus('Preparing the plate detector and character recognizer…');
+  await Promise.all([
+    getSession(URLS.detector, 'Plate detector', onStatus),
+    getSession(URLS.plateModel, 'Plate character recognition', onStatus),
+    loadPlateConfig(onStatus)
+  ]);
+
+  onStatus('Preparing the nearby-text detector…');
+  await getSession(URLS.textDetector, 'Label text detector', onStatus);
+
+  onStatus('Preparing English label recognition…');
+  await Promise.all([
+    getSession(URLS.englishModel, 'English label recognizer', onStatus),
+    getDictionary(URLS.englishDict, 'dictionary:english', onStatus)
+  ]);
+
+  onStatus('Preparing Urdu label recognition…');
+  await Promise.all([
+    getSession(URLS.urduModel, 'Urdu label recognizer', onStatus),
+    getDictionary(URLS.urduDict, 'dictionary:arabic', onStatus)
+  ]);
+
+  return true;
 }
 
 export async function runBrowserAnpr(file, onStatus = () => {}) {
