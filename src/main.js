@@ -1,5 +1,4 @@
 import './style.css';
-import { runBrowserAnpr } from './anpr/browser-engine.js';
 
 const $ = (id) => document.getElementById(id);
 
@@ -354,6 +353,7 @@ async function recognizePlate() {
   showStatus('Detecting plate regions and reading characters…');
 
   try {
+    const { runBrowserAnpr } = await import('./anpr/browser-engine.js');
     const result = await runBrowserAnpr(selectedFile, (message) => {
       $('processingText').textContent = message;
       showStatus(message);
