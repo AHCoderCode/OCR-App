@@ -18,6 +18,7 @@ const STATE_DB = 'browser-anpr-session';
 const STATE_VERSION = 1;
 const STATE_STORE = 'session';
 const sessions = new Map();
+const sessionRunQueues = new Map();
 let plateConfigPromise;
 let ortReady = false;
 
@@ -266,6 +267,19 @@ async function getSession(url, label, onStatus) {
     sessions.delete(url);
     throw error;
   }
+}
+
+function runWithSessionLock(key, session, feeds) {
+  const previous = sessionRunQueues.get(key) || Promise.resolve();
+  const run = previous.catch(() => {}).then(() => session.run(feeds));
+  let queued;
+  queued = run.finally(() => {
+    if (sessionRunQueues.get(key) === queued) {
+      sessionRunQueues.delete(key);
+    }
+  });
+  sessionRunQueues.set(key, queued);
+  return queued;
 }
 
 async function loadPlateConfig(onStatus) {
@@ -633,7 +647,7 @@ async function recognizeLabelLine(crop, lang, onStatus) {
   }
 
   const tensor = new ort.Tensor('float32', tensorData, [1, 3, h, maxW]);
-  const outputMap = await session.run({ [session.inputNames[0]]: tensor });
+  const outputMap = await runWithSessionLock(modelUrl, session, { [session.inputNames[0]]: tensor });
   const output = outputMap[session.outputNames[0]];
   const dims = output.dims;
   const timeSteps = Number(dims[dims.length - 2]);
