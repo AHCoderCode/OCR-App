@@ -20,10 +20,22 @@ const sessions = new Map();
 let plateConfigPromise;
 let ortReady = false;
 
-const REGIONS = [
-  'Khyber Pakhtunkhwa', 'Azad Jammu and Kashmir', 'Gilgit-Baltistan',
-  'Balochistan', 'Peshawar', 'Karachi', 'Quetta', 'Lahore', 'Multan',
-  'Muzaffarabad', 'Islamabad', 'Gilgit', 'Sindh', 'Punjab', 'ICT'
+const REGION_LABELS = [
+  ['KHYBERPAKHTUNKHWA', 'Khyber Pakhtunkhwa', null],
+  ['AZADJAMMUKASHMIR', 'Azad Jammu and Kashmir', null],
+  ['GILGITBALTISTAN', 'Gilgit-Baltistan', null],
+  ['BALOCHISTAN', 'Balochistan', null],
+  ['PESHAWAR', 'Khyber Pakhtunkhwa', 'Peshawar'],
+  ['KARACHI', 'Sindh', 'Karachi'],
+  ['QUETTA', 'Balochistan', 'Quetta'],
+  ['LAHORE', 'Punjab', 'Lahore'],
+  ['MULTAN', 'Punjab', 'Multan'],
+  ['MUZAFFARABAD', 'Azad Jammu and Kashmir', 'Muzaffarabad'],
+  ['ICT', 'Islamabad Capital Territory', 'Islamabad'],
+  ['ISLAMABAD', 'Islamabad Capital Territory', 'Islamabad'],
+  ['SINDH', 'Sindh', null],
+  ['PUNJAB', 'Punjab', null],
+  ['GILGIT', 'Gilgit-Baltistan', 'Gilgit']
 ];
 const URDU_PAKISTAN = ['پاکستان', 'الباكستان', 'باكستان'];
 
@@ -623,9 +635,34 @@ function normalizeLatin(text) {
     .toUpperCase().replace(/[^A-Z0-9]/g, '');
 }
 
-function locateRegion(text) {
-  const normalized = normalizeLatin(text);
-  return REGIONS.find((region) => normalized.includes(normalizeLatin(region))) || null;
+function locateRegion(texts) {
+  const matches = [];
+
+  for (const rawText of texts) {
+    const rawValue = String(rawText || '');
+    const normalized = normalizeLatin(rawValue);
+    const tokens = rawValue.toUpperCase().match(/[A-Z0-9]+/g) || [];
+
+    for (const [marker, region, city] of REGION_LABELS) {
+      const found = marker === 'ICT'
+        ? tokens.includes('ICT')
+        : normalized.includes(marker);
+
+      if (found) matches.push({ region, city, rawText: rawValue });
+    }
+  }
+
+  const regions = [...new Set(matches.map((item) => item.region))];
+  if (regions.length !== 1) return null;
+
+  const region = regions[0];
+  const matched = matches.find((item) => item.region === region);
+
+  return {
+    region_hint: region,
+    city_hint: matched?.city || null,
+    matched_text: matched?.rawText || ''
+  };
 }
 
 function isPakistanText(text) {
@@ -636,53 +673,77 @@ function isPakistanText(text) {
 }
 
 async function addLabelHints(plate, sourceImage, onStatus) {
-  const crop = cropCanvas(sourceImage, plate.box);
+  const plateWidth = plate.box.x2 - plate.box.x1;
+  const plateHeight = plate.box.y2 - plate.box.y1;
+  const paddingX = Math.max(4, Math.round(plateWidth * 0.08));
+  const paddingTop = Math.max(3, Math.round(plateHeight * 0.08));
+  const paddingBottom = Math.max(8, Math.round(plateHeight * 0.35));
+  const searchBox = {
+    x1: Math.max(0, plate.box.x1 - paddingX),
+    y1: Math.max(0, plate.box.y1 - paddingTop),
+    x2: Math.min(sourceImage.width, plate.box.x2 + paddingX),
+    y2: Math.min(sourceImage.height, plate.box.y2 + paddingBottom)
+  };
+  const crop = cropCanvas(sourceImage, searchBox);
   if (!crop) return plate;
+
   try {
     const boxes = await detectLabelBoxes(crop, onStatus);
     const englishResults = [];
     const urduResults = [];
 
-    for (const box of boxes.slice(0, 16)) {
-      const line = cropTextLine(crop, box);
+    for (let index = 0; index < boxes.length && index < 24; index += 1) {
+      const line = cropTextLine(crop, boxes[index]);
       if (!line) continue;
+
       const results = await Promise.all([
         recognizeLabelLine(line, 'english', onStatus).catch(() => null),
         recognizeLabelLine(line, 'arabic', onStatus).catch(() => null)
       ]);
-      if (results[0]?.text) englishResults.push(results[0]);
-      if (results[1]?.text) urduResults.push(results[1]);
+
+      if (results[0]?.text) {
+        englishResults.push({ ...results[0], line_index: index });
+      }
+      if (results[1]?.text) {
+        urduResults.push({ ...results[1], line_index: index });
+      }
     }
 
-    const all = [...englishResults, ...urduResults].sort((a, b) => b.score - a.score);
+    const all = [...englishResults, ...urduResults].sort(
+      (a, b) => a.line_index - b.line_index || b.score - a.score
+    );
     const pakistan = all.find((item) => isPakistanText(item.text));
+
     if (pakistan) {
       plate.country_hint = 'Pakistan';
       plate.country_text = pakistan.text;
       plate.country_score = pakistan.score;
     }
 
-    for (const item of englishResults.sort((a, b) => b.score - a.score)) {
-      const region = locateRegion(item.text);
-      if (!region) continue;
-      plate.region_hint = region;
-      plate.region_score = item.score;
-      if (['Karachi', 'Peshawar', 'Quetta', 'Lahore', 'Multan', 'Muzaffarabad', 'Islamabad', 'Gilgit'].includes(region)) {
-        plate.city_hint = region;
-      }
-      break;
+    const regionMatch = locateRegion(englishResults.map((item) => item.text));
+    if (regionMatch) {
+      const matchedResult = englishResults.find(
+        (item) => item.text === regionMatch.matched_text
+      );
+      plate.region_hint = regionMatch.region_hint;
+      plate.region_score = matchedResult?.score ?? null;
+      plate.city_hint = regionMatch.city_hint;
+      plate.region_text = regionMatch.matched_text;
     }
 
-    plate.label_ocr_texts = all.map((item) => ({
-      text: item.text, language: item.language, score: item.score
+    plate.visible_texts = all.map((item) => ({
+      text: item.text,
+      language: item.language,
+      score: item.score
     }));
+    plate.label_ocr_texts = plate.visible_texts;
   } catch (error) {
     console.warn('Visible label OCR unavailable:', error);
     plate.label_ocr_error = error.message || 'Visible label OCR unavailable';
   }
+
   return plate;
 }
-
 function iou(a, b) {
   const x1 = Math.max(a.x1, b.x1);
   const y1 = Math.max(a.y1, b.y1);
