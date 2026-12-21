@@ -1,0 +1,9 @@
+{
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "functions": {
+    "api/anpr.py": {
+      "includeFiles": "anpr-service/**",
+      "maxDuration": 300
+    }
+  }
+}
