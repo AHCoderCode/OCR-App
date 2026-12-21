@@ -237,7 +237,11 @@ async function getSession(url, label, onStatus) {
       enableCpuMemArena: true
     };
 
-    if (navigator.gpu?.requestAdapter) {
+    // The compact English label recognizer is deliberately WASM-only.
+    // Its shared session is invoked several times per image, and WebGPU has
+    // produced session-state errors on this browser path. The plate models
+    // can still use WebGPU when available.
+    if (url !== URLS.englishModel && navigator.gpu?.requestAdapter) {
       try {
         const adapter = await navigator.gpu.requestAdapter();
         if (adapter) {
