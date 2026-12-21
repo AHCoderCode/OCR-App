@@ -830,7 +830,7 @@ async function addLabelHints(plate, sourceImage, onStatus) {
     plate.country_score = countryResult.score;
   }
 
-  const regionMatch = locateRegion([regionResult?.text, badgeResult?.text].filter(Boolean));
+  const regionMatch = locateRegion([regionResult?.text, badgeResult?.text, countryResult?.text].filter(Boolean));
   if (regionMatch) {
     const matched = [regionResult, badgeResult].find(
       (item) => item?.text === regionMatch.matched_text
