@@ -356,7 +356,7 @@ async function recognizePlate() {
     const formData = new FormData();
     formData.append('file', selectedFile, selectedFile.name);
 
-    const response = await fetch('/api/anpr', {
+    const response = await fetch('/api/anpr/recognize', {
       method: 'POST',
       body: formData
     });
