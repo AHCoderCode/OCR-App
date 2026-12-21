@@ -370,7 +370,9 @@ function createPlateCard(plate, index) {
     : [];
   visibleText.textContent = visibleLines.length
     ? 'Visible text near plate: ' + visibleLines.join(' · ')
-    : 'Visible text near plate: not read';
+    : plate.label_ocr_error
+      ? 'Nearby text OCR error: ' + plate.label_ocr_error
+      : 'Visible text near plate: not read';
 
   const location = document.createElement('div');
   location.className = 'plate-location';
