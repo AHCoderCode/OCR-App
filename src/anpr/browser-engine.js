@@ -2,7 +2,7 @@ import * as ort from 'onnxruntime-web';
 import { parse as parseYaml } from 'yaml';
 
 const URLS = {
-  detector: 'https://huggingface.co/wide-video/open-image-models-v0.5.1/resolve/main/yolo-v9-s-608-license-plates-end2end.onnx',
+  detector: 'https://huggingface.co/wide-video/open-image-models-v0.5.1/resolve/main/yolo-v9-t-512-license-plates-end2end.onnx',
   plateModel: 'https://huggingface.co/bola23/trafficvision-plate-ocr-cct-s/resolve/main/cct_s_v2_global_v4e3_a70.onnx',
   plateConfigs: [
     'https://huggingface.co/bola23/trafficvision-plate-ocr-cct-s/resolve/main/cct_s_v2_global_plate_config.yaml'
@@ -15,7 +15,9 @@ const URLS = {
 };
 
 const CACHE_DB = 'browser-anpr-model-cache';
+const DB_VERSION = 2;
 const STORE = 'models';
+const STATE_STORE = 'session';
 const sessions = new Map();
 let plateConfigPromise;
 let ortReady = false;
@@ -54,39 +56,141 @@ function configureRuntime() {
 function openDb() {
   return new Promise((resolve) => {
     if (!('indexedDB' in window)) return resolve(null);
-    const request = indexedDB.open(CACHE_DB, 1);
+    const request = indexedDB.open(CACHE_DB, DB_VERSION);
     request.onupgradeneeded = () => {
-      if (!request.result.objectStoreNames.contains(STORE)) request.result.createObjectStore(STORE);
+      const db = request.result;
+      if (!db.objectStoreNames.contains(STORE)) db.createObjectStore(STORE);
+      if (!db.objectStoreNames.contains(STATE_STORE)) db.createObjectStore(STATE_STORE);
     };
-    request.onsuccess = () => resolve(request.result);
+    request.onsuccess = () => {
+      const db = request.result;
+      db.onversionchange = () => db.close();
+      resolve(db);
+    };
     request.onerror = () => resolve(null);
+    request.onblocked = () => resolve(null);
   });
+}
+
+function toArrayBuffer(value) {
+  if (value instanceof ArrayBuffer) return value;
+  if (ArrayBuffer.isView(value)) {
+    return value.buffer.slice(value.byteOffset, value.byteOffset + value.byteLength);
+  }
+  return null;
 }
 
 async function cacheRead(key) {
   const db = await openDb();
   if (!db) return null;
   return new Promise((resolve) => {
-    const request = db.transaction(STORE, 'readonly').objectStore(STORE).get(key);
-    request.onsuccess = () => resolve(request.result instanceof ArrayBuffer ? request.result : null);
+    const tx = db.transaction(STORE, 'readonly');
+    const request = tx.objectStore(STORE).get(key);
+    request.onsuccess = () => resolve(toArrayBuffer(request.result));
     request.onerror = () => resolve(null);
-    request.transaction.oncomplete = () => db.close();
+    tx.oncomplete = () => db.close();
+    tx.onerror = () => {
+      db.close();
+      resolve(null);
+    };
+    tx.onabort = () => {
+      db.close();
+      resolve(null);
+    };
   });
 }
 
 async function cacheWrite(key, value) {
   const db = await openDb();
-  if (!db) return;
-  await new Promise((resolve) => {
+  if (!db) {
+    throw new Error('This browser could not open persistent storage for recognition models.');
+  }
+
+  return new Promise((resolve, reject) => {
     const tx = db.transaction(STORE, 'readwrite');
     tx.objectStore(STORE).put(value, key);
+    tx.oncomplete = () => {
+      db.close();
+      resolve(true);
+    };
+    tx.onerror = () => {
+      const error = tx.error || new Error('The browser could not save a recognition model.');
+      db.close();
+      reject(error);
+    };
+    tx.onabort = () => {
+      const error = tx.error || new Error('The browser cancelled saving a recognition model.');
+      db.close();
+      reject(error);
+    };
+  });
+}
+
+export async function saveBrowserState(file, plates = []) {
+  const db = await openDb();
+  if (!db) return false;
+
+  try {
+    await navigator.storage?.persist?.();
+  } catch {
+  }
+
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(STATE_STORE, 'readwrite');
+    tx.objectStore(STATE_STORE).put({
+      file,
+      plates,
+      updatedAt: Date.now()
+    }, 'last-session');
+    tx.oncomplete = () => {
+      db.close();
+      resolve(true);
+    };
+    tx.onerror = () => {
+      const error = tx.error || new Error('The browser could not save this session.');
+      db.close();
+      reject(error);
+    };
+    tx.onabort = () => {
+      const error = tx.error || new Error('The browser cancelled saving this session.');
+      db.close();
+      reject(error);
+    };
+  });
+}
+
+export async function restoreBrowserState() {
+  const db = await openDb();
+  if (!db) return null;
+  return new Promise((resolve) => {
+    const tx = db.transaction(STATE_STORE, 'readonly');
+    const request = tx.objectStore(STATE_STORE).get('last-session');
+    request.onsuccess = () => resolve(request.result || null);
+    request.onerror = () => resolve(null);
+    tx.oncomplete = () => db.close();
+    tx.onerror = () => {
+      db.close();
+      resolve(null);
+    };
+    tx.onabort = () => {
+      db.close();
+      resolve(null);
+    };
+  });
+}
+
+export async function clearBrowserState() {
+  const db = await openDb();
+  if (!db) return;
+  await new Promise((resolve) => {
+    const tx = db.transaction(STATE_STORE, 'readwrite');
+    tx.objectStore(STATE_STORE).delete('last-session');
     tx.oncomplete = resolve;
     tx.onerror = resolve;
     tx.onabort = resolve;
   });
   db.close();
 }
-
 async function downloadBytes(url, label, onStatus) {
   const cached = await cacheRead(url);
   if (cached) return cached;
@@ -228,7 +332,7 @@ function enhancedCanvas(source) {
 }
 
 function makePlateDetectorInput(image) {
-  const size = 608;
+  const size = 512;
   const ratio = Math.min(size / image.height, size / image.width);
   const resizedWidth = Math.max(1, Math.round(image.width * ratio));
   const resizedHeight = Math.max(1, Math.round(image.height * ratio));
@@ -877,30 +981,13 @@ async function runRecognitionPass(image, config, onStatus) {
 }
 
 export async function preloadBrowserAnpr(onStatus = () => {}) {
-  onStatus('Downloading the recognition models once for this browser…');
+  onStatus('Preparing the plate detector and plate reader…');
   await Promise.all([
-    downloadBytes(URLS.detector, 'Plate detector', onStatus),
-    downloadBytes(URLS.plateModel, 'Plate character recognition', onStatus),
-    downloadBytes(URLS.textDetector, 'Label text detector', onStatus),
-    downloadBytes(URLS.englishModel, 'English label recognizer', onStatus),
-    downloadBytes(URLS.urduModel, 'Urdu label recognizer', onStatus),
-    loadPlateConfig(onStatus),
-    getDictionary(URLS.englishDict, 'dictionary:english', onStatus),
-    getDictionary(URLS.urduDict, 'dictionary:arabic', onStatus)
+    getSession(URLS.detector, 'Plate detector', onStatus),
+    getSession(URLS.plateModel, 'Plate character recognition', onStatus),
+    loadPlateConfig(onStatus)
   ]);
-
-  onStatus('Preparing the recognition models…');
-  for (const [url, label] of [
-    [URLS.detector, 'Plate detector'],
-    [URLS.plateModel, 'Plate character recognition'],
-    [URLS.textDetector, 'Label text detector'],
-    [URLS.englishModel, 'English label recognizer'],
-    [URLS.urduModel, 'Urdu label recognizer']
-  ]) {
-    await getSession(url, label, onStatus);
-  }
-
-  onStatus('Recognition models are ready in this browser.');
+  onStatus('Plate models are ready and saved in this browser.');
   return true;
 }
 export async function runBrowserAnpr(file, onStatus = () => {}) {
@@ -927,14 +1014,20 @@ export async function runBrowserAnpr(file, onStatus = () => {}) {
     plates = mergePasses(plates, await runRecognitionPass(enhancedCanvas(image), config, onStatus));
   }
 
-  for (const plate of plates) {
-    await addLabelHints(plate, image, onStatus);
-  }
-
   return {
     engine: 'browser-fast-alpr-onnx',
     processing_location: 'browser',
     human_verification_required: true,
     plates
   };
+}
+
+export async function enrichBrowserAnprLabels(file, plates, onStatus = () => {}) {
+  if (!(file instanceof File)) throw new Error('Choose an image first.');
+  if (!Array.isArray(plates) || plates.length === 0) return plates || [];
+  const image = await fileToCanvas(file);
+  for (const plate of plates) {
+    await addLabelHints(plate, image, onStatus);
+  }
+  return plates;
 }
