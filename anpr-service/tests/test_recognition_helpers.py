@@ -163,3 +163,15 @@ def test_urdu_ocr_uses_required_rapidocr_enum_configuration(monkeypatch):
         "Rec.ocr_version": main.OCRVersion.PPOCRV5,
     }
 
+def test_urdu_pakistan_ocr_variant_with_arabic_article_is_recognized():
+    match = match_country_label([], ["الباكستان"])
+
+    assert match is not None
+    assert match["country_hint"] == "Pakistan"
+    assert match["matched_text"] == "الباكستان"
+    assert match["language"] == "urdu"
+
+
+def test_urdu_country_alias_requires_a_complete_label():
+    assert match_country_label([], ["FالباكستانX"]) is None
+
