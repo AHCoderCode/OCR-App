@@ -259,13 +259,27 @@ function makePlateOcrInput(crop, config) {
   const source = pixelsOf(resized.canvas).data;
   const tensorData = new Uint8Array(width * height * channels);
   const padding = config.padding_color;
-  const pad = Array.isArray(padding) ? Number(padding[0]) : Number(padding ?? 114);
-  tensorData.fill(Number.isFinite(pad) ? Math.max(0, Math.min(255, pad)) : 114);
+  const paddingValues = Array.isArray(padding) ? padding : [padding ?? 114];
+  const pad = Number(paddingValues[0]);
+  const safePad = Number.isFinite(pad) ? Math.max(0, Math.min(255, pad)) : 114;
+  if (channels === 1) {
+    tensorData.fill(safePad);
+  } else {
+    const padG = Number.isFinite(Number(paddingValues[1])) ? Number(paddingValues[1]) : safePad;
+    const padB = Number.isFinite(Number(paddingValues[2])) ? Number(paddingValues[2]) : safePad;
+    for (let i = 0; i < tensorData.length; i += 3) {
+      tensorData[i] = safePad;
+      tensorData[i + 1] = padG;
+      tensorData[i + 2] = padB;
+    }
+  }
 
+  const offsetX = config.keep_aspect_ratio ? Math.floor((width - resized.width) / 2) : 0;
+  const offsetY = config.keep_aspect_ratio ? Math.floor((height - resized.height) / 2) : 0;
   for (let y = 0; y < resized.height; y += 1) {
     for (let x = 0; x < resized.width; x += 1) {
       const src = (y * resized.width + x) * 4;
-      const dst = (y * width + x) * channels;
+      const dst = ((y + offsetY) * width + x + offsetX) * channels;
       if (channels === 1) {
         tensorData[dst] = Math.round(source[src] * 0.299 + source[src + 1] * 0.587 + source[src + 2] * 0.114);
       } else {
