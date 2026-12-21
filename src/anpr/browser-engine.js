@@ -2,17 +2,16 @@ import * as ort from 'onnxruntime-web';
 import { parse as parseYaml } from 'yaml';
 
 const URLS = {
-  detector: 'https://github.com/ankandrew/open-image-models/releases/download/assets/yolo-v9-s-608-license-plates-end2end.onnx',
-  plateModel: 'https://github.com/ankandrew/cnn-ocr-lp/releases/download/arg-plates/cct_s_v2_global.onnx',
+  detector: 'https://huggingface.co/wide-video/open-image-models-v0.5.1/resolve/main/yolo-v9-s-608-license-plates-end2end.onnx',
+  plateModel: 'https://huggingface.co/bola23/trafficvision-plate-ocr-cct-s/resolve/main/cct_s_v2_global_v4e3_a70.onnx',
   plateConfigs: [
-    'https://github.com/ankandrew/cnn-ocr-lp/releases/download/arg-plates/cct_s_v2_global_plate_config.yaml',
-    'https://github.com/ankandrew/fast-plate-ocr/releases/download/arg-plates/cct_s_v2_global_plate_config.yaml'
+    'https://huggingface.co/bola23/trafficvision-plate-ocr-cct-s/resolve/main/cct_s_v2_global_plate_config.yaml'
   ],
-  textDetector: 'https://www.modelscope.cn/models/RapidAI/RapidOCR/resolve/v3.10.0/onnx/PP-OCRv6/det/PP-OCRv6_det_tiny.onnx',
-  englishModel: 'https://www.modelscope.cn/models/RapidAI/RapidOCR/resolve/v3.10.0/onnx/PP-OCRv6/rec/PP-OCRv6_rec_small.onnx',
-  englishDict: 'https://www.modelscope.cn/models/RapidAI/RapidOCR/resolve/v3.10.0/paddle/PP-OCRv6/rec/PP-OCRv6_rec_small/ppocrv6_dict.txt',
-  urduModel: 'https://www.modelscope.cn/models/RapidAI/RapidOCR/resolve/v3.10.0/onnx/PP-OCRv5/rec/arabic_PP-OCRv5_rec_mobile.onnx',
-  urduDict: 'https://www.modelscope.cn/models/RapidAI/RapidOCR/resolve/v3.10.0/paddle/PP-OCRv5/rec/arabic_PP-OCRv5_rec_mobile/ppocrv5_arabic_dict.txt'
+  textDetector: 'https://huggingface.co/DjB314/RapidOCR/resolve/main/v3.9.2/onnx/PP-OCRv6/det/PP-OCRv6_det_tiny.onnx',
+  englishModel: 'https://huggingface.co/DjB314/RapidOCR/resolve/main/v3.9.2/onnx/PP-OCRv6/rec/PP-OCRv6_rec_small.onnx',
+  englishDict: 'https://huggingface.co/DjB314/RapidOCR/resolve/main/v3.9.2/paddle/PP-OCRv6/rec/PP-OCRv6_rec_small/ppocrv6_dict.txt',
+  urduModel: 'https://huggingface.co/DjB314/RapidOCR/resolve/main/v3.9.2/onnx/PP-OCRv5/rec/arabic_PP-OCRv5_rec_mobile.onnx',
+  urduDict: 'https://huggingface.co/DjB314/RapidOCR/resolve/main/v3.9.2/paddle/PP-OCRv5/rec/arabic_PP-OCRv5_rec_mobile/ppocrv5_arabic_dict.txt'
 };
 
 const CACHE_DB = 'browser-anpr-model-cache';
@@ -77,7 +76,12 @@ async function downloadBytes(url, label, onStatus) {
   const cached = await cacheRead(url);
   if (cached) return cached;
   onStatus?.('Downloading ' + label + ' for this browser…');
-  const response = await fetch(url, { mode: 'cors', credentials: 'omit' });
+  let response;
+  try {
+    response = await fetch(url, { mode: 'cors', credentials: 'omit' });
+  } catch (error) {
+    throw new Error(label + ' could not be downloaded. The model host or your network blocked the browser request. Please check the connection and retry.');
+  }
   if (!response.ok) throw new Error(label + ' download failed (' + response.status + ').');
   const bytes = await response.arrayBuffer();
   if (!bytes.byteLength) throw new Error(label + ' download was empty.');
@@ -111,8 +115,13 @@ async function loadPlateConfig(onStatus) {
       let lastError;
       for (const url of URLS.plateConfigs) {
         try {
-          const response = await fetch(url, { mode: 'cors', credentials: 'omit' });
-          if (!response.ok) throw new Error('Plate OCR configuration download failed.');
+          let response;
+          try {
+            response = await fetch(url, { mode: 'cors', credentials: 'omit' });
+          } catch (error) {
+            throw new Error('Plate OCR configuration could not be downloaded. The model host or your network blocked the browser request.');
+          }
+          if (!response.ok) throw new Error('Plate OCR configuration download failed (' + response.status + ').');
           const config = parseYaml(await response.text());
           if (!config?.alphabet || !config?.img_height || !config?.img_width || !config?.max_plate_slots) {
             throw new Error('Plate OCR configuration is incomplete.');
