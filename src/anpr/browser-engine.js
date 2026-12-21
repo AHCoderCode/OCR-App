@@ -696,6 +696,12 @@ async function addLabelHints(plate, sourceImage, onStatus) {
     x2: plate.box.x2 - width * 0.12,
     y2: plate.box.y2 + height * 0.14
   });
+  const countryCrop = cropCanvas(sourceImage, {
+    x1: plate.box.x1 + width * 0.02,
+    y1: plate.box.y1 + height * 0.70,
+    x2: plate.box.x1 + width * 0.28,
+    y2: plate.box.y1 + height * 0.99
+  });
 
   try {
     onStatus?.('Reading the regional line and nearby vehicle text…');
@@ -705,12 +711,16 @@ async function addLabelHints(plate, sourceImage, onStatus) {
         : Promise.resolve(null),
       badgeCrop
         ? recognizeLabelLine(badgeCrop, 'english', onStatus).catch(() => null)
+        : Promise.resolve(null),
+      countryCrop
+        ? recognizeLabelLine(countryCrop, 'english', onStatus).catch(() => null)
         : Promise.resolve(null)
     ]);
 
     const regionResult = results[0];
     const badgeResult = results[1];
-    const candidates = [regionResult, badgeResult].filter(
+    const countryResult = results[2];
+    const candidates = [regionResult, badgeResult, countryResult].filter(
       (item) => item && item.text && normalizeLatin(item.text)
     );
     const plateKey = normalizeLatin(plate.text);
@@ -728,6 +738,15 @@ async function addLabelHints(plate, sourceImage, onStatus) {
         language: 'english',
         score: item.score
       });
+    }
+
+    const countryMatch = countryResult && isPakistanText(countryResult.text)
+      ? countryResult
+      : null;
+    if (countryMatch) {
+      plate.country_hint = 'Pakistan';
+      plate.country_text = countryMatch.text;
+      plate.country_score = countryMatch.score;
     }
 
     const regionMatch = locateRegion(
