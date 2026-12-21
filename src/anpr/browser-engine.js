@@ -774,11 +774,14 @@ async function addLabelHints(plate, sourceImage, onStatus) {
   };
 
   onStatus?.('Reading the regional line and nearby vehicle text…');
-  const [regionState, badgeState, countryState] = await Promise.all([
-    runLabelOcr(regionCrop, 'Regional line'),
-    runLabelOcr(badgeCrop, 'Vehicle badge'),
-    runLabelOcr(countryCrop, 'Country label')
-  ]);
+
+  // ONNX Runtime Web can reject overlapping run() calls on the same
+  // InferenceSession. All three label crops share the English recognizer,
+  // so execute them sequentially while retaining parallel model loading
+  // elsewhere in the application.
+  const regionState = await runLabelOcr(regionCrop, 'Regional line');
+  const badgeState = await runLabelOcr(badgeCrop, 'Vehicle badge');
+  const countryState = await runLabelOcr(countryCrop, 'Country label');
 
   const regionResult = regionState.value;
   const badgeResult = badgeState.value;
