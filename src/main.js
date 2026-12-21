@@ -243,7 +243,7 @@ async function startModelWarmup() {
     .finally(() => {
       isWarming = false;
       warmupPromise = null;
-      scanBtn.disabled = isProcessing || !selectedFile || !modelsReady;
+      scanBtn.disabled = isProcessing || !selectedFile;
     });
 
   return warmupPromise;
@@ -420,6 +420,7 @@ function renderResults(data) {
     setResultSummary('No plate region found');
     showStatus('No number plate was detected in this image.', 'error');
     drawPreview([]);
+    persistCurrentState();
     return;
   }
 
