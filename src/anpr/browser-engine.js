@@ -440,6 +440,28 @@ function cropCanvas(source, box) {
   return canvas;
 }
 
+function cropAffine(source, topLeft, topRight, bottomLeft, outputWidth = 360, outputHeight = 72) {
+  const dx2 = topRight.x - topLeft.x;
+  const dy2 = topRight.y - topLeft.y;
+  const dx3 = bottomLeft.x - topLeft.x;
+  const dy3 = bottomLeft.y - topLeft.y;
+  const determinant = dx2 * dy3 - dx3 * dy2;
+  if (Math.abs(determinant) < 0.001) return null;
+
+  const a = outputWidth * dy3 / determinant;
+  const c = -outputWidth * dx3 / determinant;
+  const b = -outputHeight * dy2 / determinant;
+  const d = outputHeight * dx2 / determinant;
+  const e = -(a * topLeft.x + c * topLeft.y);
+  const f = -(b * topLeft.x + d * topLeft.y);
+
+  const canvas = canvasOf(outputWidth, outputHeight);
+  const context = canvas.getContext('2d', { willReadFrequently: true });
+  context.setTransform(a, b, c, d, e, f);
+  context.drawImage(source, 0, 0);
+  return canvas;
+}
+
 function deskewLabelCrop(source, degrees = 8) {
   const radians = degrees * Math.PI / 180;
   const width = Math.ceil(
@@ -619,6 +641,10 @@ async function recognizeLabelLine(crop, lang, onStatus) {
   if (!timeSteps || !vocab || output.data.length < timeSteps * vocab) {
     throw new Error('Label OCR returned an unsupported output shape.');
   }
+  if (chars.length !== vocab) {
+    throw new Error('Label OCR dictionary mismatch: the model outputs ' + vocab +
+      ' character classes but the dictionary contains ' + chars.length + '.');
+  }
 
   let previous = -1;
   let text = '';
@@ -699,99 +725,103 @@ async function addLabelHints(plate, sourceImage, onStatus) {
   const height = plate.box.y2 - plate.box.y1;
   if (width < 20 || height < 12) return plate;
 
-  // The small lower rows contain the regional line and vehicle badge.
-  // Keeping the large registration-number row out prevents it being reported
-  // as unrelated nearby text.
-  const regionCrop = cropCanvas(sourceImage, {
-    x1: plate.box.x1 + width * 0.18,
-    y1: plate.box.y1 + height * 0.56,
-    x2: plate.box.x2 - width * 0.005,
-    y2: plate.box.y1 + height * 0.94
-  });
+  // Rectify the slanted regional line into a single horizontal text strip.
+  const left = plate.box.x1 + width * 0.28;
+  const right = plate.box.x2 - width * 0.015;
+  const regionCrop = cropAffine(
+    sourceImage,
+    { x: left, y: plate.box.y1 + height * 0.64 },
+    { x: right, y: plate.box.y1 + height * 0.46 },
+    { x: left, y: plate.box.y1 + height * 0.85 },
+    360,
+    72
+  );
+
+  // This crop excludes the registration number and reads the separate badge.
   const badgeCrop = cropCanvas(sourceImage, {
-    x1: plate.box.x1 + width * 0.31,
-    y1: plate.box.y1 + height * 0.82,
-    x2: plate.box.x2 - width * 0.12,
-    y2: plate.box.y2 + height * 0.14
+    x1: plate.box.x1 + width * 0.37,
+    y1: plate.box.y1 + height * 0.83,
+    x2: plate.box.x1 + width * 0.83,
+    y2: Math.min(sourceImage.height, plate.box.y1 + height * 1.04)
   });
+
   const countryCrop = cropCanvas(sourceImage, {
     x1: plate.box.x1 + width * 0.02,
-    y1: plate.box.y1 + height * 0.70,
-    x2: plate.box.x1 + width * 0.28,
-    y2: plate.box.y1 + height * 0.99
+    y1: plate.box.y1 + height * 0.78,
+    x2: plate.box.x1 + width * 0.27,
+    y2: Math.min(sourceImage.height, plate.box.y1 + height * 1.01)
   });
 
-  try {
-    onStatus?.('Reading the regional line and nearby vehicle text…');
-    const results = await Promise.all([
-      regionCrop
-        ? recognizeLabelLine(deskewLabelCrop(regionCrop), 'english', onStatus).catch((error) => {
-            console.warn('Regional line OCR failed:', error);
-            return null;
-          })
-        : Promise.resolve(null),
-      badgeCrop
-        ? recognizeLabelLine(deskewLabelCrop(badgeCrop), 'english', onStatus).catch((error) => {
-            console.warn('Vehicle badge OCR failed:', error);
-            return null;
-          })
-        : Promise.resolve(null),
-      countryCrop
-        ? recognizeLabelLine(countryCrop, 'english', onStatus).catch(() => null)
-        : Promise.resolve(null)
-    ]);
-
-    const regionResult = results[0];
-    const badgeResult = results[1];
-    const countryResult = results[2];
-    const candidates = [regionResult, badgeResult, countryResult].filter(
-      (item) => item && item.text && normalizeLatin(item.text)
-    );
-    const plateKey = normalizeLatin(plate.text);
-    const visible = [];
-    const seen = new Set();
-
-    for (const item of candidates) {
-      const text = String(item.text || '').trim();
-      const key = normalizeLatin(text);
-      if (!key || (plateKey && (key === plateKey || plateKey.includes(key)))) continue;
-      if (seen.has(key)) continue;
-      seen.add(key);
-      visible.push({
-        text,
-        language: 'english',
-        score: item.score
-      });
+  const runLabelOcr = async (crop, label, deskew = false) => {
+    if (!crop) return { value: null, error: null };
+    try {
+      const input = deskew ? deskewLabelCrop(crop, 8) : crop;
+      return {
+        value: await recognizeLabelLine(input, 'english', onStatus),
+        error: null
+      };
+    } catch (error) {
+      console.warn(label + ' OCR failed:', error);
+      return {
+        value: null,
+        error: label + ': ' + (error.message || 'recognition failed')
+      };
     }
+  };
 
-    const countryMatch = countryResult && isPakistanText(countryResult.text)
-      ? countryResult
-      : null;
-    if (countryMatch) {
-      plate.country_hint = 'Pakistan';
-      plate.country_text = countryMatch.text;
-      plate.country_score = countryMatch.score;
-    }
+  onStatus?.('Reading the regional line and nearby vehicle text…');
+  const [regionState, badgeState, countryState] = await Promise.all([
+    runLabelOcr(regionCrop, 'Regional line'),
+    runLabelOcr(badgeCrop, 'Vehicle badge'),
+    runLabelOcr(countryCrop, 'Country label')
+  ]);
 
-    const regionMatch = locateRegion(
-      [regionResult?.text, badgeResult?.text].filter(Boolean)
-    );
-    if (regionMatch) {
-      const matched = [regionResult, badgeResult].find(
-        (item) => item?.text === regionMatch.matched_text
-      );
-      plate.region_hint = regionMatch.region_hint;
-      plate.city_hint = regionMatch.city_hint;
-      plate.region_text = regionMatch.matched_text;
-      plate.region_score = matched?.score ?? null;
-    }
+  const regionResult = regionState.value;
+  const badgeResult = badgeState.value;
+  const countryResult = countryState.value;
+  const candidates = [regionResult, badgeResult, countryResult].filter(
+    (item) => item && item.text && normalizeLatin(item.text)
+  );
+  const plateKey = normalizeLatin(plate.text);
+  const visible = [];
+  const seen = new Set();
 
-    plate.visible_texts = visible;
-    plate.label_ocr_texts = visible;
-  } catch (error) {
-    console.warn('Visible label OCR unavailable:', error);
-    plate.label_ocr_error = error.message || 'Visible label OCR unavailable';
+  for (const item of candidates) {
+    const text = String(item.text || '').trim();
+    const key = normalizeLatin(text);
+    if (!key || (plateKey && (key === plateKey || plateKey.includes(key)))) continue;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    visible.push({
+      text,
+      language: 'english',
+      score: item.score
+    });
   }
+
+  if (countryResult && isPakistanText(countryResult.text)) {
+    plate.country_hint = 'Pakistan';
+    plate.country_text = countryResult.text;
+    plate.country_score = countryResult.score;
+  }
+
+  const regionMatch = locateRegion([regionResult?.text, badgeResult?.text].filter(Boolean));
+  if (regionMatch) {
+    const matched = [regionResult, badgeResult].find(
+      (item) => item?.text === regionMatch.matched_text
+    );
+    plate.region_hint = regionMatch.region_hint;
+    plate.city_hint = regionMatch.city_hint;
+    plate.region_text = regionMatch.matched_text;
+    plate.region_score = matched?.score ?? null;
+  }
+
+  plate.visible_texts = visible;
+  plate.label_ocr_texts = visible;
+
+  const errors = [regionState.error, badgeState.error, countryState.error].filter(Boolean);
+  if (errors.length) plate.label_ocr_error = errors.join(' | ');
+  else delete plate.label_ocr_error;
 
   return plate;
 }
