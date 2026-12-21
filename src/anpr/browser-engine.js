@@ -478,6 +478,7 @@ function findTextComponents(data, outWidth, outHeight, inputWidth, inputHeight) 
     let maxY = -1;
     let sum = 0;
     let area = 0;
+    let scorePixels = 0;
 
     while (head < tail) {
       const position = queue[head++];
@@ -487,8 +488,11 @@ function findTextComponents(data, outWidth, outHeight, inputWidth, inputHeight) 
       minY = Math.min(minY, y);
       maxX = Math.max(maxX, x);
       maxY = Math.max(maxY, y);
-      sum += Number(data[position]);
       area += 1;
+      if (binary[position]) {
+        sum += Number(data[position]);
+        scorePixels += 1;
+      }
 
       for (let dy = -1; dy <= 1; dy += 1) {
         for (let dx = -1; dx <= 1; dx += 1) {
@@ -507,9 +511,9 @@ function findTextComponents(data, outWidth, outHeight, inputWidth, inputHeight) 
 
     const width = maxX - minX + 1;
     const height = maxY - minY + 1;
-    if (area < 8 || width < 3 || height < 3) continue;
+    if (scorePixels < 8 || width < 3 || height < 3) continue;
 
-    const score = sum / Math.max(1, area);
+    const score = sum / Math.max(1, scorePixels);
     if (score < 0.5) continue;
 
     const marginX = Math.max(2, Math.round(height * 0.35));
@@ -768,23 +772,24 @@ async function addLabelHints(plate, sourceImage, onStatus) {
 
     const plateKey = normalizeLatin(plate.text);
     const uniqueByText = new Map();
-    const all = [...englishResults, ...urduResults]
-      .sort((a, b) => a.line_index - b.line_index || b.score - a.score)
-      .filter((item) => {
-        const value = String(item.text || '').trim();
-        const latinKey = normalizeLatin(value);
-        const exactKey = value.normalize('NFKC').replace(/\\s+/g, ' ').toUpperCase();
-        if (!value || (plateKey && latinKey &&
-          (latinKey === plateKey || (latinKey.length >= 3 && plateKey.includes(latinKey))))) {
-          return false;
-        }
-        const key = latinKey || exactKey;
-        const previous = uniqueByText.get(key);
-        if (!previous || item.score > previous.score) {
-          uniqueByText.set(key, item);
-        }
-        return false;
-      });
+    const candidates = [...englishResults, ...urduResults]
+      .sort((a, b) => a.line_index - b.line_index || b.score - a.score);
+
+    for (const item of candidates) {
+      const value = String(item.text || '').trim();
+      const latinKey = normalizeLatin(value);
+      const exactKey = value.normalize('NFKC').replace(/\\s+/g, ' ').toUpperCase();
+      if (!value || (plateKey && latinKey &&
+        (latinKey === plateKey || (latinKey.length >= 3 && plateKey.includes(latinKey))))) {
+        continue;
+      }
+      const key = latinKey || exactKey;
+      const previous = uniqueByText.get(key);
+      if (!previous || item.score > previous.score) {
+        uniqueByText.set(key, item);
+      }
+    }
+
     const uniqueVisible = [...uniqueByText.values()].sort(
       (a, b) => a.line_index - b.line_index || b.score - a.score
     );
