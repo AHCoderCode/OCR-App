@@ -778,7 +778,7 @@ async function addLabelHints(plate, sourceImage, onStatus) {
     for (const item of candidates) {
       const value = String(item.text || '').trim();
       const latinKey = normalizeLatin(value);
-      const exactKey = value.normalize('NFKC').replace(/\\s+/g, ' ').toUpperCase();
+      const exactKey = value.normalize('NFKC').replace(/\s+/g, ' ').toUpperCase();
       if (!value || (plateKey && latinKey &&
         (latinKey === plateKey || (latinKey.length >= 3 && plateKey.includes(latinKey))))) {
         continue;
@@ -877,31 +877,32 @@ async function runRecognitionPass(image, config, onStatus) {
 }
 
 export async function preloadBrowserAnpr(onStatus = () => {}) {
-  onStatus('Preparing the plate detector and character recognizer…');
+  onStatus('Downloading the recognition models once for this browser…');
   await Promise.all([
-    getSession(URLS.detector, 'Plate detector', onStatus),
-    getSession(URLS.plateModel, 'Plate character recognition', onStatus),
-    loadPlateConfig(onStatus)
-  ]);
-
-  onStatus('Preparing the nearby-text detector…');
-  await getSession(URLS.textDetector, 'Label text detector', onStatus);
-
-  onStatus('Preparing English label recognition…');
-  await Promise.all([
-    getSession(URLS.englishModel, 'English label recognizer', onStatus),
-    getDictionary(URLS.englishDict, 'dictionary:english', onStatus)
-  ]);
-
-  onStatus('Preparing Urdu label recognition…');
-  await Promise.all([
-    getSession(URLS.urduModel, 'Urdu label recognizer', onStatus),
+    downloadBytes(URLS.detector, 'Plate detector', onStatus),
+    downloadBytes(URLS.plateModel, 'Plate character recognition', onStatus),
+    downloadBytes(URLS.textDetector, 'Label text detector', onStatus),
+    downloadBytes(URLS.englishModel, 'English label recognizer', onStatus),
+    downloadBytes(URLS.urduModel, 'Urdu label recognizer', onStatus),
+    loadPlateConfig(onStatus),
+    getDictionary(URLS.englishDict, 'dictionary:english', onStatus),
     getDictionary(URLS.urduDict, 'dictionary:arabic', onStatus)
   ]);
 
+  onStatus('Preparing the recognition models…');
+  for (const [url, label] of [
+    [URLS.detector, 'Plate detector'],
+    [URLS.plateModel, 'Plate character recognition'],
+    [URLS.textDetector, 'Label text detector'],
+    [URLS.englishModel, 'English label recognizer'],
+    [URLS.urduModel, 'Urdu label recognizer']
+  ]) {
+    await getSession(url, label, onStatus);
+  }
+
+  onStatus('Recognition models are ready in this browser.');
   return true;
 }
-
 export async function runBrowserAnpr(file, onStatus = () => {}) {
   if (!(file instanceof File)) throw new Error('Choose an image first.');
   if (!['image/jpeg', 'image/png', 'image/webp'].includes(file.type)) {
