@@ -283,7 +283,7 @@ function decodePlate(outputs, config, session) {
   const plateName = session.outputNames.find((name) => name.toLowerCase() === 'plate') || session.outputNames[0];
   const regionName = session.outputNames.find((name) => name.toLowerCase() === 'region');
   const data = outputs[plateName].data;
-  const alphabet = Array.from(String(config.alphabet));
+  const alphabet = Array.isArray(config.alphabet) ? config.alphabet : Array.from(String(config.alphabet));
   const slots = Number(config.max_plate_slots);
   const vocab = alphabet.length;
   if (!slots || !vocab || data.length < slots * vocab) {
@@ -438,6 +438,44 @@ function findTextComponents(data, outWidth, outHeight, inputWidth, inputHeight) 
   return components.sort((a, b) => a.y1 - b.y1 || a.x1 - b.x1).slice(0, 30);
 }
 
+function groupTextLineBoxes(boxes) {
+  const ordered = [...boxes].sort((a, b) =>
+    ((a.y1 + a.y2) / 2) - ((b.y1 + b.y2) / 2) || a.x1 - b.x1
+  );
+  const lines = [];
+
+  for (const box of ordered) {
+    const centerY = (box.y1 + box.y2) / 2;
+    const height = box.y2 - box.y1;
+    const line = lines.find((candidate) => {
+      const candidateCenterY = (candidate.y1 + candidate.y2) / 2;
+      const candidateHeight = candidate.y2 - candidate.y1;
+      const verticalOverlap = Math.min(candidate.y2, box.y2) - Math.max(candidate.y1, box.y1);
+      const minHeight = Math.max(1, Math.min(height, candidateHeight));
+      const horizontalGap = box.x1 > candidate.x2
+        ? box.x1 - candidate.x2
+        : candidate.x1 > box.x2
+          ? candidate.x1 - box.x2
+          : 0;
+      return verticalOverlap / minHeight > 0.35 &&
+        Math.abs(centerY - candidateCenterY) < Math.max(height, candidateHeight) * 0.55 &&
+        horizontalGap < Math.max(height, candidateHeight) * 3;
+    });
+
+    if (!line) {
+      lines.push({ ...box });
+    } else {
+      line.x1 = Math.min(line.x1, box.x1);
+      line.y1 = Math.min(line.y1, box.y1);
+      line.x2 = Math.max(line.x2, box.x2);
+      line.y2 = Math.max(line.y2, box.y2);
+      line.score = Math.max(line.score, box.score);
+    }
+  }
+
+  return lines.sort((a, b) => a.y1 - b.y1 || a.x1 - b.x1);
+}
+
 async function detectLabelBoxes(crop, onStatus) {
   onStatus?.('Finding visible country and region text…');
   const session = await getSession(URLS.textDetector, 'Label text detector', onStatus);
@@ -451,7 +489,18 @@ async function detectLabelBoxes(crop, onStatus) {
     throw new Error('Label detector returned an unsupported output shape.');
   }
 
-  return findTextComponents(output.data, outWidth, outHeight, prepared.width, prepared.height);
+  const scaleX = crop.width / prepared.width;
+  const scaleY = crop.height / prepared.height;
+  const originalSizeBoxes = findTextComponents(
+    output.data, outWidth, outHeight, prepared.width, prepared.height
+  ).map((box) => ({
+    x1: Math.round(box.x1 * scaleX),
+    y1: Math.round(box.y1 * scaleY),
+    x2: Math.round(box.x2 * scaleX),
+    y2: Math.round(box.y2 * scaleY),
+    score: box.score
+  }));
+  return groupTextLineBoxes(originalSizeBoxes);
 }
 
 function cropTextLine(source, box) {
@@ -681,7 +730,7 @@ export async function runBrowserAnpr(file, onStatus = () => {}) {
   const config = await loadPlateConfig(onStatus);
   let plates = await runRecognitionPass(image, config, onStatus);
 
-  if (plates.some((plate) => !plate.text || !Number.isFinite(plate.character_score) || plate.character_score < 0.6)) {
+  if (!plates.length || plates.some((plate) => !plate.text || !Number.isFinite(plate.character_score) || plate.character_score < 0.6)) {
     onStatus('Checking uncertain readings with image enhancement…');
     plates = mergePasses(plates, await runRecognitionPass(enhancedCanvas(image), config, onStatus));
   }
