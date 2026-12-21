@@ -522,6 +522,8 @@ scanBtn.addEventListener('click', recognizePlate);
 $('copyBtn').addEventListener('click', copyResults);
 $('downloadBtn').addEventListener('click', downloadResults);
 
+startModelWarmup();
+
 window.addEventListener('beforeunload', () => {
   if (previewUrl) URL.revokeObjectURL(previewUrl);
 });
