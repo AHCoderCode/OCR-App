@@ -58,7 +58,7 @@ export default async function handler(request) {
     const outgoing = new FormData();
     outgoing.append('file', file, file.name || 'vehicle-image');
 
-    const target = serviceUrl.replace(/\\/+$/, '') + '/recognize';
+    const target = serviceUrl.replace(/\/+$/, '') + '/recognize';
     const upstream = await fetch(target, {
       method: 'POST',
       headers: {
