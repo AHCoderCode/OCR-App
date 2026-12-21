@@ -21,7 +21,11 @@ const ALLOWED_TYPES = new Set([
 let selectedFile = null;
 let previewUrl = null;
 let isProcessing = false;
+let isWarming = false;
+let modelsReady = false;
+let warmupPromise = null;
 let lastResults = [];
+let activeRunToken = 0;
 let previewVersion = 0;
 let toastTimer = null;
 
@@ -47,7 +51,7 @@ function setResultSummary(message) {
 
 function setBusy(busy) {
   isProcessing = busy;
-  scanBtn.disabled = busy || !selectedFile;
+  scanBtn.disabled = busy || isWarming || !selectedFile;
   fileInput.disabled = busy;
   dropZone.setAttribute('aria-disabled', busy ? 'true' : 'false');
   $('removeBtn').disabled = busy;
@@ -88,7 +92,8 @@ function releasePreview() {
   previewStage.classList.add('hidden');
 }
 
-function clearImage(showMessage = true) {
+function clearImage(showMessage = true, clearSaved = true) {
+  activeRunToken += 1;
   releasePreview();
   selectedFile = null;
   fileInput.value = '';
@@ -97,6 +102,12 @@ function clearImage(showMessage = true) {
   $('fileSize').textContent = '';
   scanBtn.disabled = true;
   clearResults();
+
+  if (clearSaved) {
+    import('./anpr/browser-engine.js')
+      .then(({ clearBrowserState }) => clearBrowserState())
+      .catch((error) => console.warn('Could not clear saved browser session:', error));
+  }
 
   if (showMessage) {
     showStatus('Image removed.');
@@ -165,6 +176,79 @@ function drawPreview(plates = []) {
   image.src = previewUrl;
 }
 
+async function persistCurrentState() {
+  if (!selectedFile) return;
+  try {
+    const { saveBrowserState } = await import('./anpr/browser-engine.js');
+    await saveBrowserState(selectedFile, lastResults);
+  } catch (error) {
+    console.warn('Could not save the current browser session:', error);
+  }
+}
+
+async function restoreSavedSession() {
+  try {
+    const { restoreBrowserState } = await import('./anpr/browser-engine.js');
+    const saved = await restoreBrowserState();
+    if (!saved?.file || !(saved.file instanceof Blob)) return;
+
+    selectedFile = saved.file;
+    previewUrl = URL.createObjectURL(saved.file);
+    $('fileName').textContent = saved.file.name || 'Restored vehicle image';
+    $('fileSize').textContent = formatSize(saved.file.size || 0);
+    fileDetails.classList.remove('hidden');
+    scanBtn.disabled = isWarming || !modelsReady;
+
+    const savedPlates = Array.isArray(saved.plates) ? saved.plates : [];
+    if (savedPlates.length) {
+      renderResults({ plates: savedPlates });
+      showStatus('Restored your previous image and recognition results from this browser.', 'success');
+    } else {
+      showStatus('Your previous image has been restored from this browser.', 'success');
+      setResultSummary('Image restored');
+      drawPreview();
+    }
+  } catch (error) {
+    console.warn('Could not restore the saved browser session:', error);
+  }
+}
+
+async function startModelWarmup() {
+  if (modelsReady) return true;
+  if (warmupPromise) return warmupPromise;
+
+  isWarming = true;
+  scanBtn.disabled = true;
+  showStatus('Loading the compact plate detector and plate reader.');
+
+  warmupPromise = import('./anpr/browser-engine.js')
+    .then(({ preloadBrowserAnpr }) => preloadBrowserAnpr((message) => {
+      if (selectedFile && !isProcessing) showStatus(message);
+    }))
+    .then(() => {
+      modelsReady = true;
+      if (selectedFile) {
+        showStatus('Plate models are ready. You can now scan; the models stay saved in this browser.', 'success');
+      }
+      return true;
+    })
+    .catch((error) => {
+      modelsReady = false;
+      console.warn('Recognition model preparation failed:', error);
+      if (selectedFile) {
+        showStatus('Model preparation failed: ' + (error.message || 'Please check the connection and retry.'), 'error');
+      }
+      return false;
+    })
+    .finally(() => {
+      isWarming = false;
+      warmupPromise = null;
+      scanBtn.disabled = isProcessing || !selectedFile;
+    });
+
+  return warmupPromise;
+}
+
 function handleFile(file) {
   if (!file || isProcessing) return;
 
@@ -183,7 +267,7 @@ function handleFile(file) {
     return;
   }
 
-  clearImage(false);
+  clearImage(false, false);
 
   selectedFile = file;
   previewUrl = URL.createObjectURL(file);
@@ -192,10 +276,12 @@ function handleFile(file) {
   $('fileSize').textContent = formatSize(file.size);
   fileDetails.classList.remove('hidden');
 
-  scanBtn.disabled = false;
-  showStatus('Image ready. Original image quality will be preserved.', 'success');
+  scanBtn.disabled = isWarming || !modelsReady;
+  showStatus('Image ready. Preparing the compact plate models…');
   setResultSummary('Ready to recognize');
   drawPreview();
+  persistCurrentState();
+  startModelWarmup();
 }
 
 function confidenceLabel(value) {
@@ -275,6 +361,19 @@ function createPlateCard(plate, index) {
     region.textContent = 'Visible region: not read from plate text';
   }
 
+  const visibleText = document.createElement('div');
+  visibleText.className = 'plate-location';
+  const visibleLines = Array.isArray(plate.visible_texts)
+    ? plate.visible_texts
+        .map((item) => String(item.text || '').trim())
+        .filter(Boolean)
+    : [];
+  visibleText.textContent = visibleLines.length
+    ? 'Visible text near plate: ' + visibleLines.join(' · ')
+    : plate.label_ocr_error
+      ? 'Nearby text OCR error: ' + plate.label_ocr_error
+      : 'Visible text near plate: not read';
+
   const location = document.createElement('div');
   location.className = 'plate-location';
 
@@ -301,9 +400,9 @@ function createPlateCard(plate, index) {
     alternativeValues.textContent = alternatives.join(' · ');
 
     alternativeLine.append(alternativeLabel, alternativeValues);
-    card.append(top, text, scores, country, region, alternativeLine, location);
+    card.append(top, text, scores, country, region, visibleText, alternativeLine, location);
   } else {
-    card.append(top, text, scores, country, region, location);
+    card.append(top, text, scores, country, region, visibleText, location);
   }
   return card;
 }
@@ -323,6 +422,7 @@ function renderResults(data) {
     setResultSummary('No plate region found');
     showStatus('No number plate was detected in this image.', 'error');
     drawPreview([]);
+    persistCurrentState();
     return;
   }
 
@@ -342,50 +442,67 @@ function renderResults(data) {
   );
 
   drawPreview(lastResults);
+  persistCurrentState();
 }
 
 async function recognizePlate() {
   if (!selectedFile || isProcessing) return;
+  if (!modelsReady) {
+    const ready = await startModelWarmup();
+    if (!ready || !modelsReady) return;
+  }
 
+  const fileForRun = selectedFile;
+  const runToken = ++activeRunToken;
   clearResults();
   setBusy(true);
   setResultSummary('Analyzing vehicle image…');
-  showStatus('Detecting plate regions and reading characters…');
+  showStatus('Detecting and reading the number plate…');
 
   try {
-    const formData = new FormData();
-    formData.append('file', selectedFile, selectedFile.name);
-
-    const response = await fetch('/api/anpr', {
-      method: 'POST',
-      body: formData
+    const { runBrowserAnpr } = await import('./anpr/browser-engine.js');
+    const result = await runBrowserAnpr(fileForRun, (message) => {
+      if (runToken !== activeRunToken) return;
+      $('processingText').textContent = message;
+      showStatus(message);
     });
 
-    const responseText = await response.text();
-    let result = {};
-
-    try {
-      result = responseText ? JSON.parse(responseText) : {};
-    } catch {
-      throw new Error('The recognition service returned an unreadable response.');
-    }
-
-    if (!response.ok) {
-      throw new Error(result.detail || result.error || 'Number-plate recognition failed.');
-    }
-
+    if (runToken !== activeRunToken) return;
     renderResults(result);
 
     if (lastResults.length > 0) {
-      showToast('Recognition complete. Verify the reading visually.');
+      showToast('Plate recognition complete. Nearby text is being checked separately.');
+
+      import('./anpr/browser-engine.js')
+        .then(({ enrichBrowserAnprLabels }) => enrichBrowserAnprLabels(
+          fileForRun,
+          result.plates,
+          (message) => {
+            if (runToken === activeRunToken) {
+              showStatus('Nearby text: ' + message);
+            }
+          }
+        ))
+        .then((plates) => {
+          if (runToken !== activeRunToken) return;
+          renderResults({ plates });
+          showStatus('Plate and nearby-text recognition finished. Verify the readings visually.', 'success');
+        })
+        .catch((error) => {
+          if (runToken !== activeRunToken) return;
+          console.warn('Nearby-text recognition unavailable:', error);
+          showStatus('The plate was read. Nearby text could not be completed: ' +
+            (error.message || 'recognition unavailable.'), 'error');
+        });
     }
   } catch (error) {
+    if (runToken !== activeRunToken) return;
     console.error('Number-plate recognition error:', error);
     setResultSummary('Recognition unavailable');
     showStatus(error.message || 'The recognition request failed.', 'error');
     showToast('Could not recognize this image.');
   } finally {
-    setBusy(false);
+    if (runToken === activeRunToken) setBusy(false);
   }
 }
 
@@ -400,6 +517,10 @@ function resultText() {
       (plate.country_text ? ' (' + plate.country_text + ')' : '') +
       '\nRegion: ' + (plate.region_hint || 'Not read from visible plate text') +
       (plate.city_hint ? ' (' + plate.city_hint + ')' : '') +
+      '\nVisible text near plate: ' +
+      (Array.isArray(plate.visible_texts)
+        ? plate.visible_texts.map((item) => item.text).filter(Boolean).join(' · ')
+        : 'Not read') +
       '\nHuman verification required';
   }).join('\n\n');
 }
@@ -477,6 +598,9 @@ $('removeBtn').addEventListener('click', () => {
 scanBtn.addEventListener('click', recognizePlate);
 $('copyBtn').addEventListener('click', copyResults);
 $('downloadBtn').addEventListener('click', downloadResults);
+
+restoreSavedSession();
+startModelWarmup();
 
 window.addEventListener('beforeunload', () => {
   if (previewUrl) URL.revokeObjectURL(previewUrl);
