@@ -7,11 +7,8 @@ const URLS = {
   plateConfigs: [
     'https://huggingface.co/bola23/trafficvision-plate-ocr-cct-s/resolve/main/cct_s_v2_global_plate_config.yaml'
   ],
-  textDetector: 'https://huggingface.co/DjB314/RapidOCR/resolve/main/v3.9.2/onnx/PP-OCRv6/det/PP-OCRv6_det_tiny.onnx',
   englishModel: 'https://huggingface.co/DjB314/RapidOCR/resolve/main/v3.9.2/onnx/PP-OCRv6/rec/PP-OCRv6_rec_small.onnx',
-  englishDict: 'https://huggingface.co/DjB314/RapidOCR/resolve/main/v3.9.2/paddle/PP-OCRv6/rec/PP-OCRv6_rec_small/ppocrv6_dict.txt',
-  urduModel: 'https://huggingface.co/DjB314/RapidOCR/resolve/main/v3.9.2/onnx/PP-OCRv5/rec/arabic_PP-OCRv5_rec_mobile.onnx',
-  urduDict: 'https://huggingface.co/DjB314/RapidOCR/resolve/main/v3.9.2/paddle/PP-OCRv5/rec/arabic_PP-OCRv5_rec_mobile/ppocrv5_arabic_dict.txt'
+  englishDict: 'https://huggingface.co/DjB314/RapidOCR/resolve/main/v3.9.2/paddle/PP-OCRv6/rec/PP-OCRv6_rec_small/ppocrv6_dict.txt'
 };
 
 const CACHE_DB = 'browser-anpr-model-cache';
@@ -396,7 +393,7 @@ async function detectPlates(image, onStatus) {
   for (let i = 0; i + 6 < values.length; i += 7) {
     if (output.dims.length === 3 && output.dims[0] > 1 && Number(values[i]) !== 0) continue;
     const score = Number(values[i + 6]);
-    if (!Number.isFinite(score) || score < 0.35) continue;
+    if (!Number.isFinite(score) || score < 0.55) continue;
 
     const box = {
       x1: Math.max(0, Math.round((values[i + 1] - prepared.padX) / prepared.ratio)),
@@ -408,7 +405,27 @@ async function detectPlates(image, onStatus) {
       plates.push({ box, detection_score: score });
     }
   }
-  return plates.sort((a, b) => a.box.y1 - b.box.y1 || a.box.x1 - b.box.x1);
+  const ordered = plates.sort((a, b) => a.box.y1 - b.box.y1 || a.box.x1 - b.box.x1);
+  return ordered.filter((candidate) => {
+    const candidateArea = Math.max(1,
+      (candidate.box.x2 - candidate.box.x1) * (candidate.box.y2 - candidate.box.y1)
+    );
+    return !ordered.some((other) => {
+      if (other === candidate) return false;
+      const otherArea = Math.max(1,
+        (other.box.x2 - other.box.x1) * (other.box.y2 - other.box.y1)
+      );
+      if (otherArea <= candidateArea * 2.5 || candidateArea / otherArea > 0.25) {
+        return false;
+      }
+      const ix1 = Math.max(candidate.box.x1, other.box.x1);
+      const iy1 = Math.max(candidate.box.y1, other.box.y1);
+      const ix2 = Math.min(candidate.box.x2, other.box.x2);
+      const iy2 = Math.min(candidate.box.y2, other.box.y2);
+      const intersection = Math.max(0, ix2 - ix1) * Math.max(0, iy2 - iy1);
+      return intersection / candidateArea >= 0.72;
+    });
+  });
 }
 
 function cropCanvas(source, box) {
@@ -537,205 +554,6 @@ async function readPlate(crop, config, onStatus) {
   return decodePlate(outputs, config, session);
 }
 
-function makeTextDetectorInput(image) {
-  const shortSide = Math.min(image.width, image.height);
-  let ratio = Math.max(736 / Math.max(shortSide, 1), 1);
-  let width = Math.max(32, Math.round(image.width * ratio / 32) * 32);
-  let height = Math.max(32, Math.round(image.height * ratio / 32) * 32);
-  if (width * height > 8_000_000) {
-    const shrink = Math.sqrt(8_000_000 / (width * height));
-    width = Math.max(32, Math.round(width * shrink / 32) * 32);
-    height = Math.max(32, Math.round(height * shrink / 32) * 32);
-  }
-
-  const resized = resizeCanvas(image, width, height);
-  const data = pixelsOf(resized).data;
-  const plane = width * height;
-  const tensorData = new Float32Array(plane * 3);
-  for (let i = 0; i < plane; i += 1) {
-    const p = i * 4;
-    tensorData[i] = data[p + 2] / 127.5 - 1;
-    tensorData[plane + i] = data[p + 1] / 127.5 - 1;
-    tensorData[plane * 2 + i] = data[p] / 127.5 - 1;
-  }
-
-  return {
-    tensor: new ort.Tensor('float32', tensorData, [1, 3, height, width]),
-    width, height
-  };
-}
-
-function findTextComponents(data, outWidth, outHeight, inputWidth, inputHeight) {
-  const total = outWidth * outHeight;
-  const binary = new Uint8Array(total);
-  for (let i = 0; i < total; i += 1) {
-    if (Number(data[i]) > 0.3) binary[i] = 1;
-  }
-
-  const dilated = new Uint8Array(total);
-  for (let y = 0; y < outHeight; y += 1) {
-    for (let x = 0; x < outWidth; x += 1) {
-      const index = y * outWidth + x;
-      if (!binary[index]) continue;
-      dilated[index] = 1;
-      if (x + 1 < outWidth) dilated[index + 1] = 1;
-      if (y + 1 < outHeight) dilated[index + outWidth] = 1;
-      if (x + 1 < outWidth && y + 1 < outHeight) {
-        dilated[index + outWidth + 1] = 1;
-      }
-    }
-  }
-
-  const visited = new Uint8Array(total);
-  const queue = new Int32Array(total);
-  const components = [];
-
-  for (let start = 0; start < total && components.length < 100; start += 1) {
-    if (visited[start] || !dilated[start]) continue;
-
-    let head = 0;
-    let tail = 0;
-    queue[tail++] = start;
-    visited[start] = 1;
-    let minX = outWidth;
-    let minY = outHeight;
-    let maxX = -1;
-    let maxY = -1;
-    let sum = 0;
-    let area = 0;
-    let scorePixels = 0;
-
-    while (head < tail) {
-      const position = queue[head++];
-      const x = position % outWidth;
-      const y = Math.floor(position / outWidth);
-      minX = Math.min(minX, x);
-      minY = Math.min(minY, y);
-      maxX = Math.max(maxX, x);
-      maxY = Math.max(maxY, y);
-      area += 1;
-      if (binary[position]) {
-        sum += Number(data[position]);
-        scorePixels += 1;
-      }
-
-      for (let dy = -1; dy <= 1; dy += 1) {
-        for (let dx = -1; dx <= 1; dx += 1) {
-          if (!dx && !dy) continue;
-          const nx = x + dx;
-          const ny = y + dy;
-          if (nx < 0 || ny < 0 || nx >= outWidth || ny >= outHeight) continue;
-          const next = ny * outWidth + nx;
-          if (!visited[next] && dilated[next]) {
-            visited[next] = 1;
-            queue[tail++] = next;
-          }
-        }
-      }
-    }
-
-    const width = maxX - minX + 1;
-    const height = maxY - minY + 1;
-    if (scorePixels < 8 || width < 3 || height < 3) continue;
-
-    const score = sum / Math.max(1, scorePixels);
-    if (score < 0.5) continue;
-
-    const marginX = Math.max(2, Math.round(height * 0.35));
-    const marginY = Math.max(2, Math.round(height * 0.3));
-    const sx = inputWidth / outWidth;
-    const sy = inputHeight / outHeight;
-    components.push({
-      x1: Math.max(0, Math.floor((minX - marginX) * sx)),
-      y1: Math.max(0, Math.floor((minY - marginY) * sy)),
-      x2: Math.min(inputWidth, Math.ceil((maxX + 1 + marginX) * sx)),
-      y2: Math.min(inputHeight, Math.ceil((maxY + 1 + marginY) * sy)),
-      score
-    });
-  }
-
-  return components
-    .sort((a, b) => b.score - a.score || a.y1 - b.y1 || a.x1 - b.x1)
-    .slice(0, 60)
-    .sort((a, b) => a.y1 - b.y1 || a.x1 - b.x1);
-}
-function groupTextLineBoxes(boxes) {
-  const ordered = [...boxes].sort((a, b) =>
-    ((a.y1 + a.y2) / 2) - ((b.y1 + b.y2) / 2) || a.x1 - b.x1
-  );
-  const lines = [];
-
-  for (const box of ordered) {
-    const centerY = (box.y1 + box.y2) / 2;
-    const height = box.y2 - box.y1;
-    const line = lines.find((candidate) => {
-      const candidateCenterY = (candidate.y1 + candidate.y2) / 2;
-      const candidateHeight = candidate.y2 - candidate.y1;
-      const verticalOverlap = Math.min(candidate.y2, box.y2) - Math.max(candidate.y1, box.y1);
-      const minHeight = Math.max(1, Math.min(height, candidateHeight));
-      const horizontalGap = box.x1 > candidate.x2
-        ? box.x1 - candidate.x2
-        : candidate.x1 > box.x2
-          ? candidate.x1 - box.x2
-          : 0;
-      return verticalOverlap / minHeight > 0.35 &&
-        Math.abs(centerY - candidateCenterY) < Math.max(height, candidateHeight) * 0.55 &&
-        horizontalGap < Math.max(height, candidateHeight) * 3;
-    });
-
-    if (!line) {
-      lines.push({ ...box });
-    } else {
-      line.x1 = Math.min(line.x1, box.x1);
-      line.y1 = Math.min(line.y1, box.y1);
-      line.x2 = Math.max(line.x2, box.x2);
-      line.y2 = Math.max(line.y2, box.y2);
-      line.score = Math.max(line.score, box.score);
-    }
-  }
-
-  return lines.sort((a, b) => a.y1 - b.y1 || a.x1 - b.x1);
-}
-
-async function detectLabelBoxes(crop, onStatus) {
-  onStatus?.('Finding visible country and region text…');
-  const session = await getSession(URLS.textDetector, 'Label text detector', onStatus);
-  const prepared = makeTextDetectorInput(crop);
-  const outputs = await session.run({ [session.inputNames[0]]: prepared.tensor });
-  const output = outputs[session.outputNames[0]];
-  const dims = output.dims;
-  const outHeight = Number(dims[dims.length - 2]);
-  const outWidth = Number(dims[dims.length - 1]);
-  if (!outHeight || !outWidth || outHeight * outWidth > output.data.length) {
-    throw new Error('Label detector returned an unsupported output shape.');
-  }
-
-  const scaleX = crop.width / prepared.width;
-  const scaleY = crop.height / prepared.height;
-  const originalSizeBoxes = findTextComponents(
-    output.data, outWidth, outHeight, prepared.width, prepared.height
-  ).map((box) => ({
-    x1: Math.round(box.x1 * scaleX),
-    y1: Math.round(box.y1 * scaleY),
-    x2: Math.round(box.x2 * scaleX),
-    y2: Math.round(box.y2 * scaleY),
-    score: box.score
-  }));
-  return groupTextLineBoxes(originalSizeBoxes);
-}
-
-function cropTextLine(source, box) {
-  const x = Math.max(0, Math.floor(box.x1));
-  const y = Math.max(0, Math.floor(box.y1));
-  const width = Math.min(source.width - x, Math.ceil(box.x2 - box.x1));
-  const height = Math.min(source.height - y, Math.ceil(box.y2 - box.y1));
-  if (width < 4 || height < 4) return null;
-  const canvas = canvasOf(width, height);
-  canvas.getContext('2d', { willReadFrequently: true })
-    .drawImage(source, x, y, width, height, 0, 0, width, height);
-  return canvas;
-}
-
 async function getDictionary(url, key, onStatus) {
   const cached = await cacheRead(key);
   if (cached) return new TextDecoder().decode(cached);
@@ -859,90 +677,74 @@ function isPakistanText(text) {
 }
 
 async function addLabelHints(plate, sourceImage, onStatus) {
-  const plateWidth = plate.box.x2 - plate.box.x1;
-  const plateHeight = plate.box.y2 - plate.box.y1;
-  const paddingX = Math.max(10, Math.round(plateWidth * 0.45));
-  const paddingTop = Math.max(10, Math.round(plateHeight * 0.45));
-  const paddingBottom = Math.max(24, Math.round(plateHeight * 1.35));
-  const searchBox = {
-    x1: Math.max(0, plate.box.x1 - paddingX),
-    y1: Math.max(0, plate.box.y1 - paddingTop),
-    x2: Math.min(sourceImage.width, plate.box.x2 + paddingX),
-    y2: Math.min(sourceImage.height, plate.box.y2 + paddingBottom)
-  };
-  const crop = cropCanvas(sourceImage, searchBox);
-  if (!crop) return plate;
+  const width = plate.box.x2 - plate.box.x1;
+  const height = plate.box.y2 - plate.box.y1;
+  if (width < 20 || height < 12) return plate;
+
+  // The small lower rows contain the regional line and vehicle badge.
+  // Keeping the large registration-number row out prevents it being reported
+  // as unrelated nearby text.
+  const regionCrop = cropCanvas(sourceImage, {
+    x1: plate.box.x1 + width * 0.22,
+    y1: plate.box.y1 + height * 0.60,
+    x2: plate.box.x2 - width * 0.015,
+    y2: plate.box.y1 + height * 0.90
+  });
+  const badgeCrop = cropCanvas(sourceImage, {
+    x1: plate.box.x1 + width * 0.31,
+    y1: plate.box.y1 + height * 0.82,
+    x2: plate.box.x2 - width * 0.12,
+    y2: plate.box.y2 + height * 0.14
+  });
 
   try {
-    const boxes = await detectLabelBoxes(crop, onStatus);
-    const englishResults = [];
-    const urduResults = [];
+    onStatus?.('Reading the regional line and nearby vehicle text…');
+    const results = await Promise.all([
+      regionCrop
+        ? recognizeLabelLine(regionCrop, 'english', onStatus).catch(() => null)
+        : Promise.resolve(null),
+      badgeCrop
+        ? recognizeLabelLine(badgeCrop, 'english', onStatus).catch(() => null)
+        : Promise.resolve(null)
+    ]);
 
-    for (let index = 0; index < boxes.length && index < 8; index += 1) {
-      const line = cropTextLine(crop, boxes[index]);
-      if (!line) continue;
-
-      const results = await Promise.all([
-        recognizeLabelLine(line, 'english', onStatus).catch(() => null),
-        recognizeLabelLine(line, 'arabic', onStatus).catch(() => null)
-      ]);
-
-      if (results[0]?.text) {
-        englishResults.push({ ...results[0], line_index: index });
-      }
-      if (results[1]?.text) {
-        urduResults.push({ ...results[1], line_index: index });
-      }
-    }
-
+    const regionResult = results[0];
+    const badgeResult = results[1];
+    const candidates = [regionResult, badgeResult].filter(
+      (item) => item && item.text && normalizeLatin(item.text)
+    );
     const plateKey = normalizeLatin(plate.text);
-    const uniqueByText = new Map();
-    const candidates = [...englishResults, ...urduResults]
-      .sort((a, b) => a.line_index - b.line_index || b.score - a.score);
+    const visible = [];
+    const seen = new Set();
 
     for (const item of candidates) {
-      const value = String(item.text || '').trim();
-      const latinKey = normalizeLatin(value);
-      const exactKey = value.normalize('NFKC').replace(/\s+/g, ' ').toUpperCase();
-      if (!value || (plateKey && latinKey &&
-        (latinKey === plateKey || (latinKey.length >= 3 && plateKey.includes(latinKey))))) {
-        continue;
-      }
-      const key = latinKey || exactKey;
-      const previous = uniqueByText.get(key);
-      if (!previous || item.score > previous.score) {
-        uniqueByText.set(key, item);
-      }
+      const text = String(item.text || '').trim();
+      const key = normalizeLatin(text);
+      if (!key || (plateKey && (key === plateKey || plateKey.includes(key)))) continue;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      visible.push({
+        text,
+        language: 'english',
+        score: item.score
+      });
     }
 
-    const uniqueVisible = [...uniqueByText.values()].sort(
-      (a, b) => a.line_index - b.line_index || b.score - a.score
+    const regionMatch = locateRegion(
+      [regionResult?.text, badgeResult?.text].filter(Boolean)
     );
-    const pakistan = uniqueVisible.find((item) => isPakistanText(item.text));
-
-    if (pakistan) {
-      plate.country_hint = 'Pakistan';
-      plate.country_text = pakistan.text;
-      plate.country_score = pakistan.score;
-    }
-
-    const regionMatch = locateRegion(englishResults.map((item) => item.text));
     if (regionMatch) {
-      const matchedResult = englishResults.find(
-        (item) => item.text === regionMatch.matched_text
+      const matched = [regionResult, badgeResult].find(
+        (item) => item?.text === regionMatch.matched_text
       );
       plate.region_hint = regionMatch.region_hint;
-      plate.region_score = matchedResult?.score ?? null;
       plate.city_hint = regionMatch.city_hint;
       plate.region_text = regionMatch.matched_text;
+      plate.region_score = matched?.score ?? null;
     }
 
-    plate.visible_texts = uniqueVisible.map((item) => ({
-      text: item.text,
-      language: item.language,
-      score: item.score
-    }));
-    plate.label_ocr_texts = plate.visible_texts;
+    plate.visible_texts = visible;
+    plate.label_ocr_texts = visible;
   } catch (error) {
     console.warn('Visible label OCR unavailable:', error);
     plate.label_ocr_error = error.message || 'Visible label OCR unavailable';
