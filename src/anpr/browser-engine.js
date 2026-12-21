@@ -45,7 +45,7 @@ function configureRuntime() {
   ort.env.logLevel = 'error';
   const cores = Number(navigator.hardwareConcurrency || 1);
   ort.env.wasm.numThreads = window.crossOriginIsolated
-    ? Math.max(1, Math.min(4, cores))
+    ? Math.max(1, Math.min(2, cores))
     : 1;
   ort.env.wasm.proxy = false;
   ort.env.wasm.wasmPaths = 'https://cdn.jsdelivr.net/npm/onnxruntime-web@1.31.1/dist/';
@@ -688,7 +688,7 @@ async function addLabelHints(plate, sourceImage, onStatus) {
     x1: plate.box.x1 + width * 0.22,
     y1: plate.box.y1 + height * 0.60,
     x2: plate.box.x2 - width * 0.015,
-    y2: plate.box.y1 + height * 0.90
+    y2: plate.box.y1 + height * 0.86
   });
   const badgeCrop = cropCanvas(sourceImage, {
     x1: plate.box.x1 + width * 0.31,
